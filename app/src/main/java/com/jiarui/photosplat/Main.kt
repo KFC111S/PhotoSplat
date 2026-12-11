@@ -995,11 +995,11 @@ private fun AmbientBubbleStage() {
                             Vector3(bw1 * burstScale, bw2 * burstScale, bw3 * burstScale),
                         )
                     }
-                    // 图片只跟炸开缩放，不参加蠕动，避免画面被拉伸变形
-                    if (burstScale != 1f) {
-                        imageEntity?.components[TransformComponent::class.java]?.apply {
-                            setScaleVector(Vector3(burstScale, burstScale, burstScale))
-                        }
+                    // 图片只跟炸开缩放，不参加蠕动，避免画面被拉伸变形。
+                    // 必须每帧都写回 burstScale（包括 1f）：否则炸开中途截图、泡泡被复用，
+                    // 图片会一直停留在放大后的 3.2 倍状态。
+                    imageEntity?.components[TransformComponent::class.java]?.apply {
+                        setScaleVector(Vector3(burstScale, burstScale, burstScale))
                     }
                 }.onFailure {
                     android.util.Log.e("PhotoSplat", "bubble scale failed", it)
