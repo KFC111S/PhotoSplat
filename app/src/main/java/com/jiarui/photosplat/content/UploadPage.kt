@@ -252,9 +252,16 @@ fun UploadPage() {
             genProgress = 0.04f
             genStartedAt = System.currentTimeMillis()
             val jpeg = withContext(Dispatchers.IO) {
+                // 截图里可能有透明区域（视频 letterbox、透明 Surface 等）：
+                // PNG 保留 alpha，服务端读进来会当成 (0,0,0)，重建后就变成黑色色块。
+                // 先铺白底压平成完全不透明的图，再上传。
+                val flat = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+                val canvas = android.graphics.Canvas(flat)
+                canvas.drawColor(android.graphics.Color.WHITE)
+                canvas.drawBitmap(bitmap, 0f, 0f, null)
                 java.io.ByteArrayOutputStream().use { out ->
                     // 上传用无损 PNG：JPEG 的 8x8 压缩块会在重建后放大成"细节缺失"
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    flat.compress(Bitmap.CompressFormat.PNG, 100, out)
                     out.toByteArray()
                 }
             }

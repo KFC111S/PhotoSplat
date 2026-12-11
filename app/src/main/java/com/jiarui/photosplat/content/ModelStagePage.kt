@@ -25,6 +25,7 @@ import com.jiarui.photosplat.data.CutRequest
 import com.jiarui.photosplat.data.ModelSelection
 import com.jiarui.photosplat.data.SpaceMode
 import com.jiarui.photosplat.data.SplatCatalog
+import com.jiarui.photosplat.data.SplatFilter
 import com.jiarui.photosplat.data.SplatModel
 import com.jiarui.photosplat.platform.exitToSharedSpace
 import com.jiarui.photosplat.stage.HeadPose
@@ -439,8 +440,15 @@ private fun ModelStage(model: SplatModel) {
 
             val loaded = withContext(Dispatchers.IO) {
                 runCatching {
+                    // 本地生成的模型先过滤掉镜头前的黑色高斯层，避免两块"黑板"挡住模型
+                    val path = if (model.fromStorage) {
+                        runCatching { SplatFilter.ensureClean(File(model.assetPath)).absolutePath }
+                            .getOrDefault(model.assetPath)
+                    } else {
+                        model.assetPath
+                    }
                     GaussianSplattingResource(
-                        model.assetPath,
+                        path,
                         if (model.fromStorage) LoadType.FROM_STORAGE else LoadType.FROM_ASSETS,
                     )
                 }
@@ -613,7 +621,13 @@ private fun hideOtherWindows(navigator: com.pico.spatial.ui.platform.containers.
         SplatCatalog.UPLOAD_CONTAINER_ID,
         GALLERY_CONTAINER_ID,
     ).forEach { id ->
-        val ok = runCatching { navigator.minimizeWindowContainer(id) }.getOrElse { false }
+        // 浏览器窗口里的视频是 SurfaceView：只 minimize 的话 surface 仍可能留在空间里，
+        // 上下黑边会像两块黑板挡在模型前面。浏览器直接 close，退出时再重新打开。
+        val ok = if (id == SplatCatalog.BROWSER_CONTAINER_ID) {
+            runCatching { navigator.closeWindowContainer(id); true }.getOrElse { false }
+        } else {
+            runCatching { navigator.minimizeWindowContainer(id) }.getOrElse { false }
+        }
         // 只有真正隐藏成功的才记下来，退出时恢复它
         if (ok) SpaceMode.rememberHidden(id)
         if (ok && id == GALLERY_CONTAINER_ID) galleryHidden = true

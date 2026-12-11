@@ -106,26 +106,22 @@ private const val SHELL_RADIUS = 0.16f * BUBBLE_SCALE
 private const val IMAGE_DISC_RADIUS = 0.137f * BUBBLE_SCALE
 
 /**
- * 图片圆盘沿气泡前方向推的距离（米）。
+ * 图片相对球心的 Z 偏移（米）。
  *
- * 圆盘原本停在球心 (z=0)，球壳前表面在 SHELL_RADIUS=0.32m 处，
- * 视角上就是"画面沉在球里"，正面看有明显凹陷。
- * 推到 0.07m：圆盘边缘处球壳横截面半径 ≈ 0.312m，仍比盘半径 0.30m 大，
- * 留出约 1cm 的玻璃边，正好贴着前帽内壁。
+ * 碗口在 z=0、与球心同面，网格原点与球心重合；碗体往后凹，
+ * 面片每帧朝眼睛旋转，投影始终保持在泡泡正中心，所以这里保持 0。
  */
-private const val IMAGE_DISC_OFFSET = 0.01f * BUBBLE_SCALE
+private const val IMAGE_DISC_OFFSET = 0f
 
-/**
- * 图片网格的球面曲率半径（米）：顶点落在以球心为圆心、这个半径的球面上，
- * 图片就真正贴着球内壁弯曲，边缘明显后退。
- *
- * 单位是绝对米（不是 BUBBLE_SCALE 倍数），上限受球壳 0.32m 和 Z 偏移 0.02m 约束：
- * 0.02 + 0.29 = 0.31，仍比球壳内壁留 1cm 余量。
- */
-private const val IMAGE_CAP_RADIUS = 0.29f
+/** 碗口半径（米）：0.30 略小于玻璃内壁 0.32，边缘刚好贴上去。 */
+private const val IMAGE_DOME_RADIUS = 0.30f
 
-/** 贴图放大指数：>1 时中心放大、边缘压缩，像透过玻璃球看（<1 会变成凹陷漏斗）。 */
-private const val IMAGE_EDGE_STRETCH = 1.35f
+/** 碗深（米）：中心凹进球心后方 0.26，形成"往里看"的纵深感。 */
+private const val IMAGE_BOWL_DEPTH = 0.16f
+
+/** 图片内芯不透明度：略低于 1，让画面透出一点玻璃/环境，不再像实心贴纸。 */
+private const val IMAGE_OPACITY = 0.85f
+
 
 /** 球内薄雾球半径：略小于外壳，刚好贴在内壁内侧。 */
 private const val HAZE_RADIUS = 0.155f * BUBBLE_SCALE
@@ -171,18 +167,23 @@ private const val TEXTURE_FLIP_Y = false
  * 球体内部的贴图：先裁成居中正圆，再按需要旋转 / 水平镜像，
  * 修正球面 UV 导致的 90° 旋转和镜像。
  */
-private fun prepareBubbleTexture(src: android.graphics.Bitmap): android.graphics.Bitmap {
-    // 不再用 clipPath 裁圆：圆外会留下 (0,0,0,0) 的透明黑，混进边缘就是那圈黑边。
-    // 改成「中心方形填满 + 只削 alpha」，边缘始终是真实画面颜色。
-    val size = minOf(src.width, src.height)
-    val square = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
-    android.graphics.Canvas(square).drawBitmap(
+private fun prepareBubbleTexture(
+    src: android.graphics.Bitmap,
+    feather: Boolean = true,
+): android.graphics.Bitmap {
+    // 整张截图都放进泡泡：不再裁掉左右/上下，直接把整幅图压进 512×512，
+    // 鱼眼会把四周卷起来，所以内容会完整保留。
+    val outW = 512
+    val outH = 512
+    val masked = android.graphics.Bitmap.createBitmap(
+        outW, outH, android.graphics.Bitmap.Config.ARGB_8888,
+    )
+    android.graphics.Canvas(masked).drawBitmap(
         src,
-        android.graphics.Rect((src.width - size) / 2, (src.height - size) / 2, (src.width + size) / 2, (src.height + size) / 2),
-        android.graphics.Rect(0, 0, size, size),
+        android.graphics.Rect(0, 0, src.width, src.height),
+        android.graphics.Rect(0, 0, outW, outH),
         android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG),
     )
-    val masked = square
     val w = masked.width
     val h = masked.height
     val out = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
@@ -198,21 +199,114 @@ private fun prepareBubbleTexture(src: android.graphics.Bitmap): android.graphics
         android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG),
     )
 
-    // 边缘羽化：圆盘 UV 把贴图的内切圆映射到几何边缘（uvR 最大 0.5），
-    // 所以在半径 82%→100% 之间只乘 alpha，RGB 保留画面颜色。
-    // 用 DST_IN 而不是裁成透明黑：预乘后边缘不会出现暗圈，只是自然变淡融进玻璃。
-    val feather = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        shader = android.graphics.RadialGradient(
-            w / 2f, h / 2f, w / 2f,
-            intArrayOf(0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt(), 0x00FFFFFF),
-            floatArrayOf(0f, 0.82f, 1f),
-            android.graphics.Shader.TileMode.CLAMP,
-        )
-        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
-    }
-    canvas.drawCircle(w / 2f, h / 2f, w / 2f, feather)
+    // 2D 鱼眼：直接在像素层面做反向映射，中心保持原样、越靠边拉伸越夸张
+    val warped = fisheyeWarp(out)
 
+    if (feather) {
+        val fw = warped.width
+        val fh = warped.height
+        val featherR = fw * 0.5f
+        val featherPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            shader = android.graphics.RadialGradient(
+                fw / 2f, fh / 2f, featherR,
+                // 半球边缘是斜的，UV 上 28% 的羽化投影后只剩很细一圈，看起来还是硬边；
+                // 从 60% 就开始缓降，投影到球面上才是真正柔和的过渡
+                intArrayOf(
+                    0xFFFFFFFF.toInt(),
+                    0xFFFFFFFF.toInt(),
+                    0xDCFFFFFF.toInt(),
+                    0x8CFFFFFF.toInt(),
+                    0x32FFFFFF,
+                    0x00FFFFFF,
+                ),
+                floatArrayOf(0f, 0.60f, 0.75f, 0.88f, 0.96f, 1f),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+        }
+        android.graphics.Canvas(warped).drawCircle(fw / 2f, fh / 2f, featherR, featherPaint)
+    }
+
+    return warped
+}
+
+/**
+ * 2D 鱼眼反向映射（Inverse Mapping）。
+ *
+ * 对输出正方形里的每个像素，按归一化半径 r 找到源图采样半径：
+ *   r_src = r + r² - r³   （r'(0)=1 中心不变形；r'(1)=0 边缘极致拉伸）
+ * 输出圆外直接置透明，所以贴到圆形网格上刚好填满、不会露边。
+ */
+private fun fisheyeWarp(src: android.graphics.Bitmap): android.graphics.Bitmap {
+    val w = src.width
+    val h = src.height
+    val cx = (w - 1) * 0.5f
+    val cy = (h - 1) * 0.5f
+    val rad = minOf(cx, cy).coerceAtLeast(1f)
+    val srcPx = IntArray(w * h)
+    src.getPixels(srcPx, 0, w, 0, 0, w, h)
+    val outPx = IntArray(w * h)
+    val centerPx = srcPx[(cy.toInt().coerceIn(0, h - 1)) * w + cx.toInt().coerceIn(0, w - 1)]
+
+    for (y in 0 until h) {
+        val ny = (y - cy) / rad
+        val ny2 = ny * ny
+        val row = y * w
+        for (x in 0 until w) {
+            val nx = (x - cx) / rad
+            val r = kotlin.math.sqrt(nx * nx + ny2)
+            if (r > 1f) {
+                outPx[row + x] = 0
+                continue
+            }
+            if (r < 1e-5f) {
+                outPx[row + x] = centerPx
+                continue
+            }
+            // 纯鱼眼：中心斜率 1（保持原样），边缘斜率 → 0（四周极度拉伸拉长）
+            val rs = r + r * r - r * r * r
+            // 强加上下拉伸：纵向采样半径再乘一个随半径增大的收缩系数，
+            // 中心 r=0 时系数=1（不变形），越靠上下两端纵向放大越狠
+            val vBoost = 1f - 0.35f * r * r
+            val fx = cx + (nx / r) * rs * rad
+            val fy = cy + (ny / r) * rs * vBoost * rad
+            outPx[row + x] = bilinearSample(srcPx, w, h, fx, fy)
+        }
+    }
+
+    val out = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+    out.setPixels(outPx, 0, w, 0, 0, w, h)
     return out
+}
+
+/** 双线性采样，避免鱼眼边缘出现明显锯齿/马赛克。 */
+private fun bilinearSample(px: IntArray, w: Int, h: Int, fx: Float, fy: Float): Int {
+    val x0 = kotlin.math.floor(fx).toInt().coerceIn(0, w - 1)
+    val y0 = kotlin.math.floor(fy).toInt().coerceIn(0, h - 1)
+    val x1 = (x0 + 1).coerceAtMost(w - 1)
+    val y1 = (y0 + 1).coerceAtMost(h - 1)
+    val tx = (fx - x0).coerceIn(0f, 1f)
+    val ty = (fy - y0).coerceIn(0f, 1f)
+    val c00 = px[y0 * w + x0]
+    val c10 = px[y0 * w + x1]
+    val c01 = px[y1 * w + x0]
+    val c11 = px[y1 * w + x1]
+    val w00 = (1f - tx) * (1f - ty)
+    val w10 = tx * (1f - ty)
+    val w01 = (1f - tx) * ty
+    val w11 = tx * ty
+    val a = ((c00 ushr 24) and 0xFF) * w00 + ((c10 ushr 24) and 0xFF) * w10 +
+        ((c01 ushr 24) and 0xFF) * w01 + ((c11 ushr 24) and 0xFF) * w11
+    val r = ((c00 ushr 16) and 0xFF) * w00 + ((c10 ushr 16) and 0xFF) * w10 +
+        ((c01 ushr 16) and 0xFF) * w01 + ((c11 ushr 16) and 0xFF) * w11
+    val g = ((c00 ushr 8) and 0xFF) * w00 + ((c10 ushr 8) and 0xFF) * w10 +
+        ((c01 ushr 8) and 0xFF) * w01 + ((c11 ushr 8) and 0xFF) * w11
+    val b = (c00 and 0xFF) * w00 + (c10 and 0xFF) * w10 +
+        (c01 and 0xFF) * w01 + (c11 and 0xFF) * w11
+    return (a.toInt().coerceIn(0, 255) shl 24) or
+        (r.toInt().coerceIn(0, 255) shl 16) or
+        (g.toInt().coerceIn(0, 255) shl 8) or
+        b.toInt().coerceIn(0, 255)
 }
 
 fun mainApp(scope: SpatialAppScope) =
@@ -393,6 +487,8 @@ private fun AmbientBubbleStage() {
     var glassRoot by remember { mutableStateOf<Entity?>(null) }
     // 图片面片实体：只给它自己设绕 X 的局部俯仰，别动球壳/薄雾/胶囊栏
     var imageEntity by remember { mutableStateOf<Entity?>(null) }
+    // 鱼眼贴图是否已经算完：没算完前不显示面片，避免先闪一块白色
+    var imageTextureReady by remember { mutableStateOf(false) }
     // 三个透明材质的引用：炸开时按进度做淡出（不持有就无法改 opacity）
     var glassShellMaterial by remember { mutableStateOf<PhysicallyBasedMaterial?>(null) }
     var glassHazeMaterial by remember { mutableStateOf<PhysicallyBasedMaterial?>(null) }
@@ -598,23 +694,26 @@ private fun AmbientBubbleStage() {
                 // 内芯半透明：透过图片能看到球壳的反光和背后的环境，更像「浸在玻璃里」。
                 // 圆形是几何裁剪出来的，不需要 alpha 遮罩，所以不会出现黑边；
                 // 渲染顺序由 DrawOrderGroup 固定，也不会和球壳互相插队。
+                // 图片本体保持 Unlit：亮度稳定，不会因为场景光照变暗
                 val planeMaterial = UnlitMaterial.create(BlendingMode.TRANSPARENT).apply {
                     setBaseColor(Color4(1f, 1f, 1f, 1f))
-                    setOpacity(0.75f)
+                    setOpacity(IMAGE_OPACITY)
                     setDepthWrite(false)
                 }
                 glassPlaneMaterial = planeMaterial
                 // 内芯：纯平圆盘（z=0），铺满气泡正面，UV 按包围方形映射，画面不拉伸；
                 // 网格会在主循环里按同样的波形重建，让图片边缘跟着球壳一起蠕动
                 val imageMesh = MeshResource.createWithMeshModel(
-                    // 曲面网格：不再用平盘 + 外凸，改成球面帽，
-                    // 顶点直接落在 0.29m 球面上（细分 64 / 12 环，弯起来不会出现折纸折线）。
+                    // 饱满半球鼓包：中心 z=+0.30（贴近玻璃前端），边缘 z=0 回到赤道
                     buildFlatDisc(
-                        IMAGE_DISC_RADIUS,
-                        segments = 64,
-                        rings = 12,
-                        edgeStretch = IMAGE_EDGE_STRETCH,
-                        capRadius = IMAGE_CAP_RADIUS,
+                        radius = IMAGE_DOME_RADIUS,
+                        segments = 128,
+                        rings = 40,
+                        time = 0f,
+                        wobbleScale = 0f,
+                        edgeStretch = 1f,
+                        bulge = 0f,
+                        capRadius = IMAGE_DOME_RADIUS,
                     ),
                     null,
                     "bubble_image_disc",
@@ -636,7 +735,10 @@ private fun AmbientBubbleStage() {
                     DrawOrderGroupComponent(drawOrderGroup, 4)
                 shell.components[DrawOrderGroupComponent::class.java] =
                     DrawOrderGroupComponent(drawOrderGroup, 1)
+
                 imageEntity = plane
+                // 贴图还没生成时先隐藏，等 LaunchedEffect 算完鱼眼再显示
+                plane.enabled = imageTextureReady
                 root.addChild(plane)
 
                 // 球内薄雾：贴着外壳内壁的半透明白球，盖在图片前面，
@@ -668,8 +770,12 @@ private fun AmbientBubbleStage() {
     // 截图更新时换纹理
     LaunchedEffect(bubble.bitmap) {
         val bmp = bubble.bitmap ?: return@LaunchedEffect
-        val masked = withContext(Dispatchers.Default) { prepareBubbleTexture(bmp) }
+        // 圆形鱼眼盘：边缘做 alpha 羽化，画面自然融进玻璃，不再是一圈硬边
+        val masked = withContext(Dispatchers.Default) { prepareBubbleTexture(bmp, feather = true) }
         glassPlaneMaterial?.setBaseColorTexture(TextureResource.create(masked))
+        // 贴图就绪后再显示面片，杜绝"先白后图"
+        imageTextureReady = true
+        imageEntity?.enabled = true
     }
 
     /**
@@ -902,7 +1008,7 @@ private fun AmbientBubbleStage() {
                 // 炸开时三个材质一起淡出（不炸时 fade=1，等于写回基准值）
                 runCatching {
                     glassShellMaterial?.setOpacity(0.22f * fade)
-                    glassPlaneMaterial?.setOpacity(0.75f * fade)
+                    glassPlaneMaterial?.setOpacity(IMAGE_OPACITY * fade)
                     glassHazeMaterial?.setOpacity(0.15f * fade)
                 }.onFailure {
                     android.util.Log.e("PhotoSplat", "bubble fade failed", it)
