@@ -26,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -108,7 +109,9 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
         mutableStateOf(bundle?.getString("browserUrl") ?: "https://www.bilibili.com")
     }
     var input by remember { mutableStateOf(url) }
-    var status by remember { mutableStateOf("比 OK 手势截取当前视频画面") }
+    var status by remember { mutableStateOf("OK 手势保持两秒截图") }
+    // OK 长按进度（0..1）：2 秒的保持需要可见反馈
+    var holdProgress by remember { mutableFloatStateOf(0f) }
     var webView by remember { mutableStateOf<WebView?>(null) }
     var triedDesktop by remember { mutableStateOf(false) }
 
@@ -117,6 +120,8 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
     var shotScale by remember { mutableFloatStateOf(0.6f) }
     var shotAlpha by remember { mutableFloatStateOf(0f) }
     var flash by remember { mutableFloatStateOf(0f) }
+    // 快门反馈的时间戳：触发瞬间就闪，不等 PNG 编码落盘
+    var flashAt by remember { mutableLongStateOf(0L) }
 
     DisposableEffect(Unit) {
         SpaceMode.onBrowserOpened()
@@ -155,17 +160,16 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
 
     // 截图涉及解码 + PNG 压缩 + 写图库，全部放 IO 线程，避免主线程 ANR。
     fun submit(activity: android.app.Activity, bitmap: Bitmap, source: String) {
+        // 先出画面/气泡，PNG 编码和写图库放后台：1080p 编码要几百毫秒，
+        // 之前放在前面导致"手势到点了还要卡一秒才截图"。
+        shot = bitmap
+        shotTick += 1
+        BubbleController.show(bitmap)
+        Log.i(TAG, "Bubble shown: ${BubbleController.state.visible}")
         scope.launch {
             val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 saveCapture(activity, bitmap)
             }
-            shutter.play(MediaActionSound.SHUTTER_CLICK)
-            shot = bitmap
-            // 气泡面板挂在 AMBIENT Stage 里（WindowContainer 内的 3D 内容会被裁掉），
-            // 交给 BubbleController，由它统一管理显示状态。
-            BubbleController.show(bitmap)
-            Log.i(TAG, "Bubble shown: ${BubbleController.state.visible}")
-            shotTick += 1
             status = file?.let { "OK · 已截图 ${it.name}（$source）" } ?: "OK · 已截图（$source）"
             Log.i(TAG, "ok-gesture captured source=$source path=${file?.absolutePath}")
         }
@@ -177,6 +181,9 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
             status = "截图失败：找不到窗口"
             return
         }
+        // 快门音 + 闪白立刻发生，让手势到点的反馈是即时的
+        shutter.play(MediaActionSound.SHUTTER_CLICK)
+        flashAt = System.currentTimeMillis()
 
         val view = webView
         if (view == null) {
@@ -233,13 +240,30 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
         }
     }
 
-    OkGestureDetector { takePhoto() }
+    OkGestureDetector(
+        onHoldProgress = { progress ->
+            holdProgress = progress
+            if (progress > 0f) status = "OK 手势保持两秒截图"
+        },
+        onTrigger = { takePhoto() },
+    )
+
+    // 闪白单独驱动：与截图内容无关，触发即闪
+    LaunchedEffect(flashAt) {
+        if (flashAt == 0L) return@LaunchedEffect
+        val t0 = System.currentTimeMillis()
+        flash = 0.55f
+        while (flash > 0.01f) {
+            val elapsed = (System.currentTimeMillis() - t0).toFloat()
+            flash = (0.55f * (1f - elapsed / 180f)).coerceAtLeast(0f)
+            delay(16)
+        }
+    }
 
     LaunchedEffect(shotTick) {
         if (shotTick == 0) return@LaunchedEffect
         shotScale = 0.6f
         shotAlpha = 0f
-        flash = 0.55f
         val frames = 60
         for (i in 1..frames) {
             val elapsed = (i / frames.toFloat()) * 900f
@@ -253,12 +277,10 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
                 elapsed < 700f -> 1f
                 else -> (1f - (elapsed - 700f) / 200f).coerceAtLeast(0f)
             }
-            flash = (0.55f * (1f - elapsed / 180f)).coerceAtLeast(0f)
             if (elapsed >= 900f) break
             delay(15)
         }
         shotAlpha = 0f
-        flash = 0f
         shot = null
     }
 
@@ -321,7 +343,13 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
             }
 
             Text(
-                status,
+                // 保持期间显示秒数，用户知道还要按多久
+                if (holdProgress > 0.02f) {
+                    "保持中… " + "%.1f".format(holdProgress * (OK_HOLD_MS / 1000f)) + "s / " +
+                        "%.1f".format(OK_HOLD_MS / 1000f) + "s"
+                } else {
+                    status
+                },
                 fontSize = 16.sp,
                 color = Color(0xFF8CE0A0),
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),

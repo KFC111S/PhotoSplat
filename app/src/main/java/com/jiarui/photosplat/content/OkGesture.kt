@@ -16,32 +16,41 @@ private const val TAG = "PhotoSplat"
 
 /** OK 手势判定阈值（实测：OK 时 gap≈0.005、index/middle≈0.65；放松时 gap≈0.04、index/middle≈1.0）。 */
 private const val OK_GAP_RATIO = 0.28f
-private const val OK_RELEASE_GAP_RATIO = 0.34f
 private const val OK_CURL_RATIO = 0.85f
-private const val OK_RELEASE_CURL_RATIO = 0.95f
 
 /**
- * 中指伸展比：OK 时中指伸直、明显比食指长（实测 mid/idx ≈ 1.5）；
+ * 中指伸展比：OK 时中指伸直、明显比食指长（实测 mid/idx ≈ 1.50）；
  * 普通捏合时食指也往拇指收，mid/idx ≈ 1.0~1.15。
  * 用这个比值把「捏合」和「OK」区分开。
  */
 private const val OK_MIDDLE_EXTEND_RATIO = 1.25f
-private const val OK_HOLD_MS = 180L
-private const val OK_RELEASE_MS = 300L
 
-/** 手短暂丢失（抖动/遮挡）时保留判定进度的宽限时间（毫秒）。 */
-private const val HAND_GRACE_MS = 350L
+/** 截图判定：OK 手势保持 1.5 秒触发（2 秒太累，实测 1.5 秒够稳）。 */
+internal const val OK_HOLD_MS = 1500L
+
+/** 姿势抖动/丢帧的容忍时间：这段时间内再回到 OK，握持计时不清零。 */
+private const val OK_TOLERANCE_MS = 400L
+
+/** 连续多久没有 OK 姿势才重新上膛（不用等手掌完全张开，避免双手互相卡住）。 */
+private const val OK_RELEASE_MS = 450L
 
 /**
- * 监听 OK 手势（拇指食指贴合 + 食指弯曲），每次手势只回调一次，
- * 必须张开手重新上膛后才能再次触发。
+ * 监听 OK 手势（拇指食指贴合 + 食指弯曲 + 中指伸展），每次手势只回调一次。
+ *
+ * 每只手各自维护"握持中/已上膛"状态：两只手同时被追踪时，
+ * 以前是 isOk 取并集、released 取交集，导致一只手放松就会卡住另一只手的手势。
+ * 现在任何一只手独立完成握持就能触发。
  *
  * 注意：手部追踪只在 Full Space（Stage 已打开）有数据。
  */
 @Composable
-fun OkGestureDetector(onTrigger: () -> Unit) {
+fun OkGestureDetector(
+    onHoldProgress: ((Float) -> Unit)? = null,
+    onTrigger: () -> Unit,
+) {
     val hands = remember { HandTrackingProvider() }
     val currentTrigger by rememberUpdatedState(onTrigger)
+    val currentHold by rememberUpdatedState(onHoldProgress)
 
     DisposableEffect(Unit) {
         hands.start()
@@ -49,11 +58,15 @@ fun OkGestureDetector(onTrigger: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
-        var closedSince = 0L
-        var openSince = 0L
-        var armed = true
+        // 每只手的独立状态：holdStart 是本次握持的起点，lastOk 是最后一次看到 OK 的时间
+        class HandState {
+            var holdStart = 0L
+            var lastOk = 0L
+            var armed = true
+        }
+
+        val states = mutableMapOf<String, HandState>()
         var lastLoggedState = -1
-        var lastSeen = 0L
         var lastLog = 0L
 
         while (true) {
@@ -65,89 +78,83 @@ fun OkGestureDetector(onTrigger: () -> Unit) {
 
             val now = System.currentTimeMillis()
             val data = hands.latestData
-            // 右手有数据不代表它被追踪（可能是零帧），两只手都要判定。
-            val tracked = listOfNotNull(data.right, data.left).filter { it.isTracked() }
-            if (tracked.isEmpty()) {
-                // 手短暂丢失时不要立刻清零，否则计时反复重启导致"很难触发"。
-                if (now - lastSeen > HAND_GRACE_MS) {
-                    closedSince = 0L
-                    openSince = 0L
-                }
-            } else {
-                lastSeen = now
+            val tracked = listOfNotNull(
+                data.right?.takeIf { it.isTracked() }?.let { "R" to it },
+                data.left?.takeIf { it.isTracked() }?.let { "L" to it },
+            )
 
-                var isOk = false
-                var released = true
-                var gap = 0f
-                var palm = 0f
-                var indexReach = 0f
-                var middleReach = 0f
-                var ringReach = 0f
-                var littleReach = 0f
-                tracked.forEach { hand ->
-                    val wrist = hand[HandJoint.Index.WRIST].position
-                    val g = (hand[HandJoint.Index.THUMB_TIP].position - hand[HandJoint.Index.INDEX_TIP].position).length()
-                    val p = (hand[HandJoint.Index.MIDDLE_PROXIMAL].position - wrist).length()
-                    val idx = (hand[HandJoint.Index.INDEX_TIP].position - wrist).length()
-                    val mid = (hand[HandJoint.Index.MIDDLE_TIP].position - wrist).length()
-                    val ring = (hand[HandJoint.Index.RING_TIP].position - wrist).length()
-                    val little = (hand[HandJoint.Index.LITTLE_TIP].position - wrist).length()
-                    ringReach = ring
-                    littleReach = little
-                    val middleExtended = mid > OK_MIDDLE_EXTEND_RATIO * idx
-                    if (g < OK_GAP_RATIO * p && idx < OK_CURL_RATIO * mid && middleExtended) {
-                        isOk = true
-                        gap = g
-                        palm = p
-                        indexReach = idx
-                        middleReach = mid
+            var triggered = false
+            var bestProgress = 0f
+            var bestLabel = "-"
+
+            tracked.forEach { (key, hand) ->
+                val m = measure(hand)
+                val st = states.getOrPut(key) { HandState() }
+                if (st.lastOk == 0L) st.lastOk = now - OK_RELEASE_MS - 1
+
+                if (!m.isOk) {
+                    // 短暂抖动不清零，真正断了才重置握持
+                    if (st.holdStart != 0L && now - st.lastOk > OK_TOLERANCE_MS) {
+                        st.holdStart = 0L
                     }
-                    released = released && (g > OK_RELEASE_GAP_RATIO * p || idx > OK_RELEASE_CURL_RATIO * mid)
-                }
-
-                if (now - lastLog > 500) {
-                    lastLog = now
-                    Log.i(
-                        TAG,
-                        "hands=${tracked.size} gap=${"%.3f".format(gap)} " +
-                            "idx=${"%.3f".format(indexReach)} mid=${"%.3f".format(middleReach)} " +
-                            "ring=${"%.3f".format(ringReach)} little=${"%.3f".format(littleReach)} " +
-                            "ok=$isOk rel=$released armed=$armed held=${now - closedSince}ms",
-                    )
-                }
-
-                when {
-                    isOk -> {
-                        openSince = 0L
-                        if (armed) {
-                            if (closedSince == 0L) closedSince = now
-                            if (now - closedSince >= OK_HOLD_MS) {
-                                armed = false
-                                closedSince = 0L
-                                currentTrigger()
-                            }
+                    // OK 姿势消失一段时间就重新上膛（不需要手掌完全张开）
+                    if (now - st.lastOk > OK_RELEASE_MS && !st.armed) {
+                        st.armed = true
+                        Log.i(TAG, "ok gesture $key re-armed")
+                    }
+                } else {
+                    st.lastOk = now
+                    if (st.armed) {
+                        if (st.holdStart == 0L) st.holdStart = now
+                        val held = now - st.holdStart
+                        val progress = (held / OK_HOLD_MS.toFloat()).coerceIn(0f, 1f)
+                        if (progress > bestProgress) {
+                            bestProgress = progress
+                            bestLabel = key
                         }
-                    }
-                    released -> {
-                        closedSince = 0L
-                        if (!armed) {
-                            if (openSince == 0L) openSince = now
-                            if (now - openSince >= OK_RELEASE_MS) {
-                                armed = true
-                                openSince = 0L
-                                Log.i(TAG, "ok gesture re-armed")
-                            }
+                        if (held >= OK_HOLD_MS) {
+                            st.armed = false
+                            st.holdStart = 0L
+                            triggered = true
+                            Log.i(TAG, "ok gesture $key triggered held=${held}ms")
                         }
-                    }
-                    else -> {
-                        closedSince = 0L
-                        openSince = 0L
                     }
                 }
             }
+
+            if (now - lastLog > 500 && tracked.isNotEmpty()) {
+                lastLog = now
+                val (key, hand) = tracked.maxByOrNull { measure(it.second).midRatio } ?: tracked[0]
+                val m = measure(hand)
+                val st = states[key]
+                Log.i(
+                    TAG,
+                    "hands=${tracked.size} key=$key gap=${"%.3f".format(m.gap)} " +
+                        "idx=${"%.3f".format(m.idx)} mid=${"%.3f".format(m.mid)} " +
+                        "gap/p=${"%.3f".format(m.gapRatio)} mid/idx=${"%.2f".format(m.midRatio)} " +
+                        "ok=${m.isOk} armed=${st?.armed} " +
+                        "held=${if (st != null && st.holdStart != 0L) now - st.holdStart else 0}ms " +
+                        "progress=${"%.2f".format(bestProgress)}($bestLabel)",
+                )
+            }
+
+            currentHold?.invoke(bestProgress)
+            if (triggered) currentTrigger()
             delay(30)
         }
     }
+}
+
+/** 单只手的判定指标。 */
+private class HandMetrics(
+    val gap: Float,
+    val palm: Float,
+    val idx: Float,
+    val mid: Float,
+    val isOk: Boolean,
+) {
+    val gapRatio: Float get() = gap / palm
+    val midRatio: Float get() = mid / idx.coerceAtLeast(1e-4f)
 }
 
 /** 手未被追踪时所有关节都在原点，用"手腕到中指根有实际跨度"确认手在视野里。 */
@@ -160,4 +167,16 @@ private fun HandPose.isTracked(): Boolean {
     if ((middleBase - wrist).length() < 0.03f) return false
     if ((middleTip - wrist).length() < 0.03f) return false
     return true
+}
+
+/** 量一只手：拇指-食指间距、掌宽、食指/中指伸展长度，并给出是否 OK。 */
+private fun measure(hand: HandPose): HandMetrics {
+    val wrist = hand[HandJoint.Index.WRIST].position
+    val gap = (hand[HandJoint.Index.THUMB_TIP].position - hand[HandJoint.Index.INDEX_TIP].position).length()
+    val palm = (hand[HandJoint.Index.MIDDLE_PROXIMAL].position - wrist).length()
+    val idx = (hand[HandJoint.Index.INDEX_TIP].position - wrist).length()
+    val mid = (hand[HandJoint.Index.MIDDLE_TIP].position - wrist).length()
+    val middleExtended = mid > OK_MIDDLE_EXTEND_RATIO * idx
+    val isOk = gap < OK_GAP_RATIO * palm && idx < OK_CURL_RATIO * mid && middleExtended
+    return HandMetrics(gap, palm, idx, mid, isOk)
 }

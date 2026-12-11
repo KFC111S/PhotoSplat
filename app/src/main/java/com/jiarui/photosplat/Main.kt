@@ -103,7 +103,29 @@ private const val SHELL_RADIUS = 0.16f * BUBBLE_SCALE
  * 内芯圆盘半径（米，已按 BUBBLE_SCALE 放大）。取球壳的 0.15/0.16 —— 比球略小一圈，
  * 图片铺满整个气泡的正面，只留一圈很薄的玻璃边（和参考图一致）。
  */
-private const val IMAGE_DISC_RADIUS = 0.15f * BUBBLE_SCALE
+private const val IMAGE_DISC_RADIUS = 0.137f * BUBBLE_SCALE
+
+/**
+ * 图片圆盘沿气泡前方向推的距离（米）。
+ *
+ * 圆盘原本停在球心 (z=0)，球壳前表面在 SHELL_RADIUS=0.32m 处，
+ * 视角上就是"画面沉在球里"，正面看有明显凹陷。
+ * 推到 0.07m：圆盘边缘处球壳横截面半径 ≈ 0.312m，仍比盘半径 0.30m 大，
+ * 留出约 1cm 的玻璃边，正好贴着前帽内壁。
+ */
+private const val IMAGE_DISC_OFFSET = 0.01f * BUBBLE_SCALE
+
+/**
+ * 图片网格的球面曲率半径（米）：顶点落在以球心为圆心、这个半径的球面上，
+ * 图片就真正贴着球内壁弯曲，边缘明显后退。
+ *
+ * 单位是绝对米（不是 BUBBLE_SCALE 倍数），上限受球壳 0.32m 和 Z 偏移 0.02m 约束：
+ * 0.02 + 0.29 = 0.31，仍比球壳内壁留 1cm 余量。
+ */
+private const val IMAGE_CAP_RADIUS = 0.29f
+
+/** 贴图放大指数：>1 时中心放大、边缘压缩，像透过玻璃球看（<1 会变成凹陷漏斗）。 */
+private const val IMAGE_EDGE_STRETCH = 1.35f
 
 /** 球内薄雾球半径：略小于外壳，刚好贴在内壁内侧。 */
 private const val HAZE_RADIUS = 0.155f * BUBBLE_SCALE
@@ -175,6 +197,20 @@ private fun prepareBubbleTexture(src: android.graphics.Bitmap): android.graphics
         matrix,
         android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG),
     )
+
+    // 边缘羽化：圆盘 UV 把贴图的内切圆映射到几何边缘（uvR 最大 0.5），
+    // 所以在半径 82%→100% 之间只乘 alpha，RGB 保留画面颜色。
+    // 用 DST_IN 而不是裁成透明黑：预乘后边缘不会出现暗圈，只是自然变淡融进玻璃。
+    val feather = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        shader = android.graphics.RadialGradient(
+            w / 2f, h / 2f, w / 2f,
+            intArrayOf(0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt(), 0x00FFFFFF),
+            floatArrayOf(0f, 0.82f, 1f),
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+    }
+    canvas.drawCircle(w / 2f, h / 2f, w / 2f, feather)
 
     return out
 }
@@ -312,7 +348,7 @@ private fun AmbientBubbleStage() {
         hmd.start()
         onDispose {
             hmd.stop()
-            SfxPlayer.release()
+            // 不再 release 音效池：模型 Stage 的拾取音效还要用，池子跟进程一起活
         }
     }
 
@@ -366,6 +402,9 @@ private fun AmbientBubbleStage() {
     var glassPlaneMaterial by remember { mutableStateOf<UnlitMaterial?>(null) }
     // 球壳网格：每帧 replaceWithMeshModel 做顶点级蠕动
     var bubbleShellMesh by remember { mutableStateOf<MeshResource?>(null) }
+    // 球壳/薄雾实体：蠕动改成缩放它们（每帧只写 Transform），不再重建网格
+    var glassShellEntity by remember { mutableStateOf<Entity?>(null) }
+    var glassHazeEntity by remember { mutableStateOf<Entity?>(null) }
     // 内芯圆盘网格：同样每帧重建，边缘跟着外壳一起被「拉伸」
     var bubbleImageMesh by remember { mutableStateOf<MeshResource?>(null) }
     // UI 只读逻辑层状态，不持有任何业务状态
@@ -539,8 +578,10 @@ private fun AmbientBubbleStage() {
                 }
                 // 球壳用可重建顶点的网格：每帧按噪声位移顶点，做真正的表面蠕动
                 glassShellMaterial = glassMaterial
+                // 球壳网格只建一次（高细分静态网格）：原来的"每 2 帧重建顶点"是掉帧主因，
+                // 蠕动感改由每帧的轻微非等比缩放实现，代价几乎为零。
                 val shellMesh = MeshResource.createWithMeshModel(
-                    buildBubbleMesh(SHELL_RADIUS, 0f),
+                    buildBubbleMesh(SHELL_RADIUS, 0f, rings = 48, segments = 96),
                     null,
                     "bubble_shell",
                 )
@@ -549,6 +590,7 @@ private fun AmbientBubbleStage() {
                 shell.components[ModelComponent::class.java] =
                     ModelComponent(shellMesh, glassMaterial)
                 root.addChild(shell)
+                glassShellEntity = shell
 
                 // 内芯缩到 0.18m，绝对方角不露出球外；
                 // 贴图带圆形 alpha 遮罩 + TRANSPARENT 混合，图片边缘自然融进球里
@@ -565,15 +607,26 @@ private fun AmbientBubbleStage() {
                 // 内芯：纯平圆盘（z=0），铺满气泡正面，UV 按包围方形映射，画面不拉伸；
                 // 网格会在主循环里按同样的波形重建，让图片边缘跟着球壳一起蠕动
                 val imageMesh = MeshResource.createWithMeshModel(
-                    buildFlatDisc(IMAGE_DISC_RADIUS),
+                    // 曲面网格：不再用平盘 + 外凸，改成球面帽，
+                    // 顶点直接落在 0.29m 球面上（细分 64 / 12 环，弯起来不会出现折纸折线）。
+                    buildFlatDisc(
+                        IMAGE_DISC_RADIUS,
+                        segments = 64,
+                        rings = 12,
+                        edgeStretch = IMAGE_EDGE_STRETCH,
+                        capRadius = IMAGE_CAP_RADIUS,
+                    ),
                     null,
                     "bubble_image_disc",
                 )
                 bubbleImageMesh = imageMesh
                 val plane = Entity()
                 // 面片朝向由动画循环用 lookAt 四元数每帧写入（不依赖欧拉角）
+                // 图片是玻璃球根节点(root)的子节点，只在球局部坐标系里沿 +Z 前移，
+                // 不参与任何每帧朝向计算：球怎么动，图片就跟着怎么动，两者永远是一个刚体。
                 plane.components[TransformComponent::class.java] = TransformComponent().apply {
                     setQuaternion(Quat.identity())
+                    setPosition(Vector3(0f, 0f, IMAGE_DISC_OFFSET))
                 }
                 plane.components[ModelComponent::class.java] =
                     ModelComponent(imageMesh, planeMaterial)
@@ -602,6 +655,7 @@ private fun AmbientBubbleStage() {
                     DrawOrderGroupComponent(drawOrderGroup, 3)
                 glassHazeMaterial = hazeMaterial
                 root.addChild(haze)
+                glassHazeEntity = haze
 
                 root.enabled = false
                 content.addEntity(root)
@@ -709,6 +763,9 @@ private fun AmbientBubbleStage() {
         var gazeSinceMs = 0L
         var gazeActive = false
         var hoverVolume = 0f
+        // 帧率诊断：每 2 秒打一次，确认动画循环没有被重建开销拖慢
+        var fpsAt = System.currentTimeMillis()
+        var fpsFrames = 0
         while (true) {
             // 炸开动画期间实体必须保持 enabled，动画播完（endBurst）才真正隐藏
             val burstStart = BubbleController.burstStartMs
@@ -815,28 +872,31 @@ private fun AmbientBubbleStage() {
                 // 胶囊栏在气泡局部坐标系里取正下方，跟着球一起转
                 val barBase = barBaseFor(basePos, quat)
 
-                // 形状一直在变：三轴各自叠两个不同频率的正弦（不等比缩放），
-                // 像肥皂泡被气流推着慢慢鼓动；叠加后不会周期性「回正」得太明显
-                // 顶点级蠕动：球壳每 2 帧重建一次。
-                // 内芯圆盘错开帧、且降到每 8 帧重建一次 —— 两个网格同帧重建会把渲染打乱。
-                if (frame % 2 == 0) {
-                    runCatching {
-                        bubbleShellMesh?.replaceWithMeshModel(buildBubbleMesh(SHELL_RADIUS * burstScale, time), null)
-                    }.onFailure {
-                        android.util.Log.e("PhotoSplat", "bubble shell mesh update failed", it)
-                    }
-                }
-                // 用奇偶帧和球壳错开：两者都是每 2 帧更新（约 30fps，够顺滑），
-                // 但永不同帧重建，避免渲染被打乱
-                if (frame % 2 == 1) {
-                    runCatching {
-                        bubbleImageMesh?.replaceWithMeshModel(
-                            buildFlatDisc(IMAGE_DISC_RADIUS * burstScale, time = time),
-                            null,
+                // 蠕动不再每帧重建顶点（那是掉帧的主因：30fps 的 CPU 重建 + 大量临时对象）。
+                // 改成给球壳/薄雾写一个很轻的非等比缩放：三轴各自不同相位的正弦，
+                // 仍然是"被气流推着鼓动"的肥皂泡感，但每帧只写 Transform，几乎不耗 CPU。
+                val bw1 = 1f + 0.014f * kotlin.math.sin(time * 1.3f)
+                val bw2 = 1f + 0.014f * kotlin.math.sin(time * 1.7f + 1.1f)
+                val bw3 = 1f + 0.014f * kotlin.math.sin(time * 1.1f + 2.3f)
+                runCatching {
+                    glassShellEntity?.components[TransformComponent::class.java]?.apply {
+                        setScaleVector(
+                            Vector3(bw1 * burstScale, bw2 * burstScale, bw3 * burstScale),
                         )
-                    }.onFailure {
-                        android.util.Log.e("PhotoSplat", "bubble image mesh update failed", it)
                     }
+                    glassHazeEntity?.components[TransformComponent::class.java]?.apply {
+                        setScaleVector(
+                            Vector3(bw1 * burstScale, bw2 * burstScale, bw3 * burstScale),
+                        )
+                    }
+                    // 图片只跟炸开缩放，不参加蠕动，避免画面被拉伸变形
+                    if (burstScale != 1f) {
+                        imageEntity?.components[TransformComponent::class.java]?.apply {
+                            setScaleVector(Vector3(burstScale, burstScale, burstScale))
+                        }
+                    }
+                }.onFailure {
+                    android.util.Log.e("PhotoSplat", "bubble scale failed", it)
                 }
 
                 // 炸开时三个材质一起淡出（不炸时 fade=1，等于写回基准值）
@@ -859,19 +919,46 @@ private fun AmbientBubbleStage() {
                 }.onFailure {
                     android.util.Log.e("PhotoSplat", "bubble anim failed", it)
                 }
-                // 只给图片面片绕自身 X 的俯仰：让画面正对眼睛（其余实体保持原样）
-                // 图片面片：LookAt 四元数（法线指向眼睛、上方向取世界 Y），
-                // 再抵消父级（玻璃球根实体）的 yaw 得到局部朝向。不走欧拉角，避免面内歪斜。
+                // 图片面片：位置固定为球局部 (0,0,OFFSET)（创建时设好，运行期永不再改），
+                // 每帧只更新"局部朝向"让它正对眼睛。
+                // 位置跟着父节点走 → 不会和球壳反向跑；朝向单独算 → 侧看时不会变成斜椭圆。
                 val eyeNow = runCatching { hmd.latestData.hmdPose.position }.getOrNull()
-                val want = if (eyeNow != null && eyeNow != Vector3.ZERO) {
-                    lookAtQuat(glassBase, eyeNow)
-                } else {
-                    null
-                }
-                if (want != null) {
-                    imageEntity?.components[TransformComponent::class.java]?.apply {
-                        setQuaternion(quat.conjugate().normalize() * want)
+                var imgWorldQuat: Quat? = null
+                if (eyeNow != null && eyeNow != Vector3.ZERO) {
+                    val want = lookAtQuat(glassBase, eyeNow)
+                    if (want != null) {
+                        val qImg = quat.conjugate().normalize() * want
+                        runCatching {
+                            imageEntity?.components[TransformComponent::class.java]?.apply {
+                                setQuaternion(qImg)
+                            }
+                        }.onFailure {
+                            android.util.Log.e("PhotoSplat", "bubble image orient failed", it)
+                        }
+                        imgWorldQuat = quat.normalize() * qImg
                     }
+                }
+
+                // 诊断：图片朝向 + 圆盘相对球心偏了多少，每秒打一次
+                if (frame % 60 == 0 && eyeNow != null && imgWorldQuat != null) {
+                    val n = imgWorldQuat.rotateVector(Vector3(0f, 0f, 1f))
+                    val tx = eyeNow.x - glassBase.x
+                    val ty = eyeNow.y - glassBase.y
+                    val tz = eyeNow.z - glassBase.z
+                    val len = kotlin.math.sqrt(tx * tx + ty * ty + tz * tz).coerceAtLeast(1e-4f)
+                    val dot = (n.x * tx + n.y * ty + n.z * tz) / len
+                    val p = imageEntity?.components[TransformComponent::class.java]?.position
+                    val off = if (p != null) {
+                        "%.3f,%.3f,%.3f".format(
+                            p.x - glassBase.x, p.y - glassBase.y, p.z - glassBase.z,
+                        )
+                    } else {
+                        "?"
+                    }
+                    android.util.Log.i(
+                        "PhotoSplat",
+                        "bubble image dot=%.3f yaw=%.1f dist=%.2f discWorldOffset=$off".format(dot, yaw, len),
+                    )
                 }
                 runCatching {
                     panelEntity?.components[TransformComponent::class.java]?.apply {
@@ -904,6 +991,16 @@ private fun AmbientBubbleStage() {
                         "y=${"%.4f".format(glassBase.y + dy)} yaw=${"%.2f".format(yaw)}",
                     )
                 }
+            }
+            fpsFrames++
+            val fpsNow = System.currentTimeMillis()
+            if (fpsNow - fpsAt >= 2000) {
+                android.util.Log.i(
+                    "PhotoSplat",
+                    "bubble fps=%.1f".format(fpsFrames * 1000f / (fpsNow - fpsAt)),
+                )
+                fpsAt = fpsNow
+                fpsFrames = 0
             }
             delay(16)
         }

@@ -6,6 +6,7 @@ import com.pico.spatial.core.math.Vector3
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 // 复用球壳的蠕动波形，保证图片和外壳同步变形
 
@@ -29,9 +30,19 @@ fun buildFlatDisc(
      * 球面放大（水中折射感）：UV 半径 = 0.5 * s^edgeStretch。
      * 指数 > 1 时，靠近中心的一段几何只采样很小的贴图范围 → 中心被放大；
      * 到边缘采样半径迅速逼近 0.5 → 边缘内容被压缩变小（像透过玻璃球看）。
-     * 1.0 = 不变形，1.3~1.5 比较自然。
+     * 1.0 = 不变形，1.3~1.5 比较自然。实测 0.7 会变成"凹透镜"，画面朝中心收缩成漏斗。
      */
-    edgeStretch: Float = 0.7f,
+    edgeStretch: Float = 1.35f,
+    /**
+     * 外凸量（米）：z = bulge * (1 - s²)，中心最靠前、边缘退回 0。
+     * 平盘贴在球心看起来是"陷进去的圆窗"，加一点外凸才像玻璃球里的透镜。
+     */
+    bulge: Float = 0f,
+    /**
+     * 非 0 时改为球面帽：顶点落在以球心为圆心、半径 capRadius 的球面上。
+     * 图片就直接贴着球内壁弯曲，边缘明显向后退，不再是"平面相框"。
+     */
+    capRadius: Float = 0f,
 ): MeshModel {
     val positions = ArrayList<Vector3>()
     val normals = ArrayList<Vector3>()
@@ -52,10 +63,18 @@ fun buildFlatDisc(
             val factor = 1f + (wobble(Vector3(ca, sa, 0f), time) - 1f) * wobbleScale
             val x = rr * ca * factor
             val y = rr * sa * factor
-            positions.add(Vector3(x, y, 0f))
-            normals.add(Vector3(0f, 0f, 1f))
-            // 拉伸映射：几何半径 s∈[0,1] → 贴图半径 s^edgeStretch * 0.5
             val s = i.toFloat() / rings
+            val z = if (capRadius > 0f) {
+                // 球面帽：z = sqrt(R² - ρ²)，ρ 是顶点到轴的半径
+                val rho2 = (x * x + y * y).coerceAtMost(capRadius * capRadius * 0.999f)
+                sqrt(capRadius * capRadius - rho2)
+            } else {
+                // 平盘的外凸模式：中心(z=bulge) 最靠前，边缘(z=0)
+                bulge * (1f - s * s)
+            }
+            positions.add(Vector3(x, y, z))
+            normals.add(Vector3(0f, 0f, 1f))
+            // 放大映射：几何半径 s∈[0,1] → 贴图半径 s^edgeStretch * 0.5
             val uvR = 0.5f * Math.pow(s.toDouble(), edgeStretch.toDouble()).toFloat()
             uvs.add(Vector2(0.5f + ca * uvR, 0.5f + sa * uvR))
         }

@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.jiarui.photosplat.data.SfxPlayer
 import com.pico.spatial.ui.platform.stub.SpatialLaunchActivity
 
 private const val TAG = "EyeTracking"
@@ -17,6 +18,8 @@ class LaunchActivity : SpatialLaunchActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 音效池跟进程走：模型 Stage 里的拾取/展开也要出声，不能只靠气泡 Stage 初始化
+        SfxPlayer.init(this)
         val granted = ContextCompat.checkSelfPermission(this, PERM_EYE_TRACKING) ==
             PackageManager.PERMISSION_GRANTED
         Log.i(TAG, "eye tracking permission granted=$granted")

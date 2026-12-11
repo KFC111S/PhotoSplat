@@ -2,6 +2,7 @@ package com.jiarui.photosplat.content
 
 import android.app.Activity
 import android.graphics.BitmapFactory
+import android.util.Log
 import android.os.Bundle
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -52,9 +53,24 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.content.SpatialView
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.pico.spatial.ui.platform.containers.OpenStageResult
+import com.pico.spatial.ui.platform.containers.SpatialNavigator
 import com.pico.spatial.ui.platform.containers.StageStyle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private const val TAG = "PhotoSplat"
+
+/** 默认窗口容器 id（与 AndroidManifest 里 pico.spatial.windowcontainer.id 一致）。 */
+private const val GALLERY_CONTAINER_ID = "YourPlanarWindowContainer"
+
+/**
+ * 收起画廊窗口，同时兼作 Stage 是否真的打开的探针：
+ * SDK 在"没有 Stage 打开"时 minimize 会返回 false，
+ * 所以不能像以前那样用无参 minimizeWindowContainer()（那会把画廊自己收掉）。
+ */
+private fun hideGallery(navigator: SpatialNavigator): Boolean =
+    runCatching { navigator.minimizeWindowContainer(GALLERY_CONTAINER_ID) }.getOrDefault(false)
 
 /** 默认空间窗口：模型画廊。 */
 @Composable
@@ -126,7 +142,10 @@ fun GalleryPage() {
     var notice by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         while (true) {
-            generated = SplatCatalog.generatedModels(context)
+            // 扫描失败（文件读写冲突等）不能把循环打断，否则列表会永久停在空/旧值
+            runCatching { SplatCatalog.generatedModels(context) }
+                .onSuccess { generated = it }
+                .onFailure { Log.w("PhotoSplat", "scan generated models failed: ${it.message}") }
             delay(3000)
         }
     }
@@ -140,15 +159,71 @@ fun GalleryPage() {
                 putString(SplatCatalog.KEY_MODEL_ID, model.id)
             }
         }
+        // 只改选择状态，不碰音效：跳转失败也不会被播放逻辑带崩
+        Log.i(TAG, "openModel click id=${model.id} storage=${model.fromStorage} stageOpen=${ModelSelection.stageOpen}")
         ModelSelection.select(bundle)
-        // Stage 已经打开时只换内容，保持初始空间位置不变；没打开才新建 Stage。
-        if (!ModelSelection.stageOpen) {
-            scope.launch {
-                navigator.openStage(SplatCatalog.STAGE_ID, StageStyle.Mixed, bundle)
-                // 画廊窗口会挡住 Stage 里的照片卡片，先最小化；退出 Stage 时恢复
-                navigator.minimizeWindowContainer()
+        scope.launch {
+            Log.i(TAG, "openModel coroutine start")
+            // stageOpen 只是我们自己的标志：Stage 被系统关掉时内容不一定 dispose，会残留 true。
+            // 用"能不能收起画廊窗口"探测 Stage 是否真的在，不信标志。
+            var stageReady = false
+            if (ModelSelection.stageOpen) {
+                stageReady = hideGallery(navigator)
+                Log.i(TAG, "probe existing stage: hideGallery=$stageReady")
+            }
+            if (!stageReady) {
+                Log.i(TAG, "calling openStage id=${SplatCatalog.STAGE_ID}")
+                val first = runCatching {
+                    navigator.openStage(SplatCatalog.STAGE_ID, StageStyle.Mixed, bundle)
+                }
+                first.onFailure { Log.e(TAG, "openStage threw", it) }
+                if (first.isFailure) {
+                    notice = "打开模型失败：${first.exceptionOrNull()?.message}"
+                    return@launch
+                }
+                var result = first.getOrNull()
+                Log.i(TAG, "openStage result=${result?.javaClass?.simpleName}")
+                if (result !is OpenStageResult.Allowed) {
+                    // 已有别的 Stage（比如浏览器用的 AMBIENT Stage）占着：先关再重开
+                    Log.w(TAG, "stage not allowed, closing current stage and retry")
+                    runCatching { navigator.closeStage() }
+                        .onFailure { Log.w(TAG, "closeStage failed: ${it.message}") }
+                    delay(400)
+                    result = runCatching {
+                        navigator.openStage(SplatCatalog.STAGE_ID, StageStyle.Mixed, bundle)
+                    }.getOrNull()
+                    Log.i(TAG, "openStage retry result=${result?.javaClass?.simpleName}")
+                    if (result !is OpenStageResult.Allowed) {
+                        notice = "系统暂时不允许打开模型，请稍后再试"
+                        return@launch
+                    }
+                }
+                // Stage 注册有延迟，立刻 minimize 会 false；重试到能收起来为止
+                var tries = 0
+                while (!stageReady && tries < 12) {
+                    delay(250)
+                    stageReady = hideGallery(navigator)
+                    tries++
+                }
+                Log.i(TAG, "gallery hidden=$stageReady tries=$tries")
+            }
+            if (!stageReady) {
+                // 宁可留在画廊，也不要把窗口收掉让用户面对空场景
+                notice = "模型已打开，但画廊窗口没收起，请再点一次"
             }
         }
+    }
+
+    // 调试入口：-e autoOpenFirst true 启动后自动点第一张作品卡，便于无手柄时验证跳转链路
+    val autoOpenFirst = remember {
+        (context as? Activity)?.intent?.getBooleanExtra("autoOpenFirst", false) ?: false
+    }
+    LaunchedEffect(autoOpenFirst, generated) {
+        if (!autoOpenFirst) return@LaunchedEffect
+        val first = generated.firstOrNull() ?: return@LaunchedEffect
+        delay(1500)
+        Log.i(TAG, "autoOpenFirst -> ${first.id}")
+        openModel(first)
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -220,7 +295,10 @@ fun GalleryPage() {
                 ModelCard(
                     model = model,
                     onOpen = { openModel(model) },
-                    onDelete = { pendingDelete = model },
+                    onDelete = {
+                        Log.i(TAG, "trash click model=${model.id}, show confirm overlay")
+                        pendingDelete = model
+                    },
                 )
             }
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -255,17 +333,20 @@ fun GalleryPage() {
         )
 
         // 删除确认遮罩：VR 射线容易误触，垃圾桶只负责弹窗，这里才真正删
+        // 只有 pendingDelete 非空才渲染：为空时这里不产生任何节点，
+        // 也就不会有全屏 Box 拦截"在空间中打开"的点击。
         pendingDelete?.let { model ->
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xAA000000))
+                    .background(Color(0x99000000))
                     .clickable { }, // 吃掉点击，避免穿透到下层卡片
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
                     modifier = Modifier
-                        .background(colors.fillSecondary, RoundedCornerShape(24.dp))
+                        // 主题色在暗色下接近黑，对话框会"隐身"，这里用固定不透明底色
+                        .background(Color(0xFF2A2A33), RoundedCornerShape(24.dp))
                         .padding(28.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -391,7 +472,10 @@ private fun ModelCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Button(onClick = onOpen) {
+            Button(onClick = {
+                Log.i(TAG, "click 在空间中打开 model=${model.id}")
+                onOpen()
+            }) {
                 Text("在空间中打开", fontSize = 20.sp)
             }
             // 只有「我的作品」才有删除入口；44dp 热区便于射线点中

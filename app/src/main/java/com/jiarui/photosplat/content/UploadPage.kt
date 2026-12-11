@@ -4,6 +4,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.util.Log
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -11,11 +17,16 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -28,7 +39,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -48,12 +61,17 @@ import com.jiarui.photosplat.data.ModelSelection
 import com.jiarui.photosplat.data.SharpClient
 import com.jiarui.photosplat.data.SplatCatalog
 import com.jiarui.photosplat.data.UploadController
+import com.jiarui.photosplat.data.UploadSession
+import com.jiarui.photosplat.platform.UploadContainerActivity
+import com.jiarui.photosplat.platform.UploadPicker
+import com.jiarui.photosplat.platform.findActivity
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import java.io.File
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -68,8 +86,10 @@ fun UploadPage() {
     // 状态与逻辑都在 Controller 里，UI 只读状态、只调方法
     val uploadController = remember { UploadController() }
 
-    var preview by remember { mutableStateOf<Bitmap?>(null) }
-    var pickedName by remember { mutableStateOf("") }
+    // 底图放在 UploadSession 里：Stage ↔ 生成窗口来回跳会重建内容，remember 的状态会丢，
+    // 退出切割后就变成"没有可用的改图底图"。
+    val preview = UploadSession.preview
+    val pickedName = UploadSession.sourceName
 
     // 最近一次画线切割的结果，供后续图文生图使用
     val cutPreviewPath = CutSession.previewFile
@@ -78,6 +98,12 @@ fun UploadPage() {
     }
     var status by remember { mutableStateOf("选择一张照片，或在浏览器里 OK 截帧后用最新截图") }
     var busy by remember { mutableStateOf(false) }
+
+    // 高斯重建进度（0..1）：按服务端阶段推进；AI 改图没有阶段信息，用秒数配不确定进度条
+    var genProgress by remember { mutableStateOf(0f) }
+    var genStartedAt by remember { mutableStateOf(0L) }
+    var editStartedAt by remember { mutableStateOf(0L) }
+    var editSeconds by remember { mutableStateOf(0) }
 
     // 图文生图：提示词、改图结果、当前任务
     var prompt by remember { mutableStateOf("") }
@@ -102,29 +128,46 @@ fun UploadPage() {
         val path = BubbleController.consumePendingImage() ?: return@LaunchedEffect
         val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(path) }
         if (bmp != null) {
-            preview = bmp
-            pickedName = path
+            UploadSession.set(bmp, path)
             status = "已载入浏览器截图，点「生成 3D」开始重建"
         } else {
             status = "截图读取失败"
         }
     }
 
-    // Activity 选图结果回传
-    LaunchedEffect(com.jiarui.photosplat.platform.UploadPicker.uri) {
-        val uri = com.jiarui.photosplat.platform.UploadPicker.uri ?: return@LaunchedEffect
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-        }.getOrNull()?.let {
-            preview = it
-            pickedName = uri.toString()
+    // 选图结果回传：靠 revision 触发，重复选同一张图也能刷新
+    LaunchedEffect(UploadPicker.revision) {
+        val uri = UploadPicker.consume() ?: return@LaunchedEffect
+        val bmp = withContext(Dispatchers.IO) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            }.onFailure { Log.w(TAG, "decode picked image failed: ${it.message}") }.getOrNull()
+        }
+        if (bmp != null) {
+            UploadSession.set(bmp, uri.toString())
             status = "已选择照片，点「生成 3D」开始重建"
+        } else {
+            status = "照片读取失败，请换一张再试"
         }
     }
 
     fun enterCut(id: String) {
         cutMode = true
         cutTitle = ModelSelection.bundle?.getString("modelTitle") ?: "我的重建"
+        // 从 Stage 点「切割」跳过来时页面是重建的，之前选的照片已经没了。
+        // 用生成时存下的原图 models/<id>.jpg，或服务端渲染图 cuts/<id>.png 恢复底图，
+        // 否则关掉切割后整页会变成"没有可用的改图底图"。
+        if (UploadSession.preview == null) {
+            val local = listOf(
+                File(context.filesDir, "models/$id.jpg"),
+                File(context.filesDir, "cuts/$id.png"),
+            ).firstOrNull { it.isFile }
+            val restored = local?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
+            if (local != null && restored != null) {
+                UploadSession.set(restored, local.name)
+                Log.i(TAG, "restore base image from ${local.name}")
+            }
+        }
         if (CutSession.jobId == id && CutSession.previewFile != null) {
             cutBitmap = runCatching { BitmapFactory.decodeFile(CutSession.previewFile!!) }.getOrNull()
         }
@@ -136,7 +179,12 @@ fun UploadPage() {
                 val previewFile = File(cutsDir, "$id.png")
                 val r = withContext(Dispatchers.IO) { SharpClient.downloadPreview(id, previewFile) }
                 if (r.isSuccess) {
-                    cutBitmap = BitmapFactory.decodeFile(previewFile.absolutePath)
+                    val bmp = BitmapFactory.decodeFile(previewFile.absolutePath)
+                    cutBitmap = bmp
+                    // 没有原图时至少用服务端渲染图当底图，退出切割后界面不会空
+                    if (bmp != null && UploadSession.preview == null) {
+                        UploadSession.set(bmp, previewFile.name)
+                    }
                     cutStatus = ""
                 } else {
                     cutStatus = "预览失败：${r.exceptionOrNull()?.message}"
@@ -152,11 +200,57 @@ fun UploadPage() {
         enterCut(id)
     }
 
+    // 云端改图计时：服务端只给一次结果，用秒数让用户知道还在跑
+    LaunchedEffect(editBusy) {
+        while (editBusy) {
+            editSeconds = ((System.currentTimeMillis() - editStartedAt) / 1000).toInt()
+            if (status.startsWith("云端 AI 改图中")) {
+                status = "云端 AI 改图中…（${editSeconds}s，最多 3 分钟）"
+            }
+            delay(500)
+        }
+    }
+
+    /** 服务端阶段 -> 进度条：queue 15%、infer 按时间爬到 80%、save 84%、done 88%。 */
+    fun applySharpStage(state: String) {
+        // 失败状态由 waitReady 抛错处理，这里不覆盖成"重建中"
+        if (state.contains("fail", true) || state.contains("error", true)) return
+        val elapsed = ((System.currentTimeMillis() - genStartedAt) / 1000).toInt()
+        when {
+            state.contains("done", true) || state.contains("complete", true) ||
+                state.contains("success", true) || state.contains("ready", true) -> {
+                genProgress = 0.88f
+                status = "模型完成，准备下载…"
+            }
+            state.contains("save", true) || state.contains("writ", true) -> {
+                genProgress = 0.84f
+                status = "保存模型中…（${elapsed}s）"
+            }
+            state.contains("infer", true) || state.contains("generat", true) ||
+                state.contains("run", true) -> {
+                // SHARP 推理通常 7–10 秒，按时间推进，避免进度条长时间不动
+                genProgress = (0.24f + elapsed / 14f * 0.56f).coerceAtMost(0.80f)
+                status = "SHARP 正在重建…（${elapsed}s）"
+            }
+            state.contains("queue", true) || state.contains("pend", true) ||
+                state.contains("wait", true) -> {
+                genProgress = 0.15f
+                status = "排队等待重建…（${elapsed}s）"
+            }
+            else -> {
+                genProgress = maxOf(genProgress, 0.2f)
+                status = "重建中：$state（${elapsed}s）"
+            }
+        }
+    }
+
     fun startFrom(bitmap: Bitmap, source: String) {
         if (busy) return
         busy = true
         scope.launch {
             status = "上传中…"
+            genProgress = 0.04f
+            genStartedAt = System.currentTimeMillis()
             val jpeg = withContext(Dispatchers.IO) {
                 java.io.ByteArrayOutputStream().use { out ->
                     // 上传用无损 PNG：JPEG 的 8x8 压缩块会在重建后放大成"细节缺失"
@@ -172,10 +266,12 @@ fun UploadPage() {
                 busy = false
                 return@launch
             }
-            status = "重建中：$id"
+            genProgress = 0.12f
+            genStartedAt = System.currentTimeMillis()
+            status = "排队中…"
 
             val waitResult = withContext(Dispatchers.IO) {
-                SharpClient.waitReady(id) { s -> }
+                SharpClient.waitReady(id) { s -> applySharpStage(s) }
             }
             if (waitResult.isFailure) {
                 status = "重建失败：${waitResult.exceptionOrNull()?.message}"
@@ -183,6 +279,7 @@ fun UploadPage() {
                 return@launch
             }
 
+            genProgress = 0.9f
             status = "下载模型…"
             val dir = File(context.filesDir, "models").apply { mkdirs() }
             val dest = File(dir, "$id.ply")
@@ -198,6 +295,7 @@ fun UploadPage() {
                 runCatching { File(dir, "$id.jpg").writeBytes(jpeg) }
             }
 
+            genProgress = 1f
             status = "完成：${file.name}（${file.length() / 1024} KB）"
             busy = false
 
@@ -252,16 +350,16 @@ fun UploadPage() {
             cutStatus = "生成切割预览…"
             val cutsDir = File(context.filesDir, "cuts").apply { mkdirs() }
             val previewFile = File(cutsDir, "$id.png")
-            val preview = withContext(Dispatchers.IO) { SharpClient.downloadPreview(id, previewFile) }
+            val previewResult = withContext(Dispatchers.IO) { SharpClient.downloadPreview(id, previewFile) }
 
             CutSession.update(
                 jobId = id,
                 originalPath = File(context.filesDir, "models/$id.ply").absolutePath,
                 cutModelPath = cutFile.absolutePath,
-                previewFile = preview.getOrNull()?.absolutePath,
+                previewFile = previewResult.getOrNull()?.absolutePath,
                 title = cutTitle.ifBlank { "我的重建" },
             )
-            cutBitmap = preview.getOrNull()?.let { BitmapFactory.decodeFile(it.absolutePath) }
+            cutBitmap = previewResult.getOrNull()?.let { BitmapFactory.decodeFile(it.absolutePath) }
             cutBusy = false
             cutStatus = "切割完成，可继续画线，或输入描述做 AI 改图"
             Log.i(TAG, "cut2d done id=$id keep=$keepSide line=($x1,$y1)-($x2,$y2)")
@@ -291,8 +389,8 @@ fun UploadPage() {
 
             val cutsDir = File(context.filesDir, "cuts").apply { mkdirs() }
             val previewFile = File(cutsDir, "$id.png")
-            val preview = withContext(Dispatchers.IO) { SharpClient.downloadPreview(id, previewFile) }
-            cutBitmap = preview.getOrNull()?.let { BitmapFactory.decodeFile(it.absolutePath) }
+            val previewResult = withContext(Dispatchers.IO) { SharpClient.downloadPreview(id, previewFile) }
+            cutBitmap = previewResult.getOrNull()?.let { BitmapFactory.decodeFile(it.absolutePath) }
             cutStatus = "已恢复原始模型"
             cutBusy = false
 
@@ -327,12 +425,19 @@ fun UploadPage() {
             return
         }
         val usingCut = CutSession.jobId == id && CutSession.previewFile != null
-        val sourceBitmap = (if (usingCut) cutBitmap else null) ?: preview
+        // 切割底图 → 当前底图 → 生成时保存的原图，逐级兜底
+        val cutSource = if (usingCut) cutBitmap ?: cutPreview else null
+        val sourceBitmap = cutSource ?: preview ?: runCatching {
+            BitmapFactory.decodeFile(File(context.filesDir, "models/$id.jpg").absolutePath)
+        }.onFailure { Log.w(TAG, "load base image failed: ${it.message}") }.getOrNull()
         if (sourceBitmap == null) {
             status = "没有可用的改图底图，请重新选择照片"
             return
         }
+        if (preview == null) UploadSession.set(sourceBitmap, "models/$id.jpg")
         editBusy = true
+        editStartedAt = System.currentTimeMillis()
+        editSeconds = 0
         scope.launch {
             status = "云端 AI 改图中…（最多 3 分钟）"
             var cloudError: String? = null
@@ -368,6 +473,11 @@ fun UploadPage() {
         // 风格化期间沿用原来的状态行文案，不额外增加元素
         Text(if (uploadController.isStyling) "上传中…" else status, fontSize = 18.sp, color = Color(0xFF8CE0A0))
 
+        // 高斯重建给出阶段进度，云端改图没有阶段信息，用不确定进度条
+        if (busy || editBusy) {
+            ProgressBar(if (busy) genProgress else null)
+        }
+
         if (cutMode) {
             CutEditor(
                 bitmap = cutBitmap,
@@ -387,6 +497,7 @@ fun UploadPage() {
                     if (id != null) undoCut(id)
                 },
                 onCancel = {
+                    // 只关画布：底图和切割结果都保留，关掉切割后原图必须还在
                     cutMode = false
                     cutStatus = ""
                 },
@@ -485,13 +596,14 @@ fun UploadPage() {
         if (!cutMode) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Button(onClick = {
-                    (context as? android.app.Activity)?.startActivityForResult(
-                        android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT).apply {
-                            addCategory(android.content.Intent.CATEGORY_OPENABLE)
-                            type = "image/*"
-                        },
-                        com.jiarui.photosplat.platform.UploadPicker.REQUEST_CODE,
-                    )
+                    // LocalContext 在 Spatial 窗口里常是 ContextWrapper，转不成 Activity 就会静默失效
+                    val host = context.findActivity() as? UploadContainerActivity
+                        ?: UploadContainerActivity.current
+                    if (host == null) {
+                        status = "当前窗口打不开相册，请从系统图库里选图"
+                    } else {
+                        host.openImagePicker()
+                    }
                 }) { Text("选择照片", fontSize = 20.sp) }
                 Button(onClick = {
                     // 用最近一次 OK 手势截取的画面
@@ -504,8 +616,7 @@ fun UploadPage() {
                         if (bmp == null) {
                             status = "截图读取失败"
                         } else {
-                            preview = bmp
-                            pickedName = latest.name
+                            UploadSession.set(bmp, latest.name)
                             status = "使用截图 ${latest.name}"
                         }
                     }
@@ -525,6 +636,45 @@ fun UploadPage() {
                 ) { Text(if (busy || uploadController.isStyling) "处理中…" else "生成 3D", fontSize = 20.sp) }
                 Button(onClick = { navigator.closeWindowContainer() }) { Text("关闭", fontSize = 20.sp) }
             }
+        }
+    }
+}
+
+/** 细进度条：[progress] 为 null 时走不确定动画（云端任务没有阶段信息）。 */
+@Composable
+private fun ProgressBar(progress: Float?) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(10.dp)
+            .clip(RoundedCornerShape(5.dp))
+            .background(Color(0xFF26262C)),
+    ) {
+        if (progress != null) {
+            val p by animateFloatAsState(progress.coerceIn(0f, 1f), tween(450), label = "progress")
+            Box(
+                Modifier
+                    .fillMaxWidth(p)
+                    .fillMaxHeight()
+                    .background(Brush.horizontalGradient(listOf(Color(0xFF8CE0A0), Color(0xFF4FD1C5)))),
+            )
+        } else {
+            val transition = rememberInfiniteTransition(label = "indeterminate")
+            val x by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+                label = "offset",
+            )
+            val segment = maxWidth * 0.36f
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .offset(x = (maxWidth - segment) * x)
+                    .width(segment)
+                    .fillMaxHeight()
+                    .background(Brush.horizontalGradient(listOf(Color(0xFF8CE0A0), Color(0xFF4FD1C5)))),
+            )
         }
     }
 }

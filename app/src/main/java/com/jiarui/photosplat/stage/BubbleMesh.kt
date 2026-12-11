@@ -45,8 +45,11 @@ internal fun wobble(dir: Vector3, time: Float): Float {
 fun buildBubbleMesh(
     radius: Float,
     time: Float,
-    rings: Int = 12,
-    segments: Int = 20,
+    // 轮廓圆润度由经度段数决定，纬度环数只影响两极：
+    // 20 环 x 72 段（2.9k 三角形）轮廓已经看不出折线，
+    // 顶点数比 48x64 少一半多，每帧重建的开销（GC/CPU）也小得多。
+    rings: Int = 20,
+    segments: Int = 72,
 ): MeshModel {
     val positions = ArrayList<Vector3>((rings + 1) * (segments + 1))
     val normals = ArrayList<Vector3>((rings + 1) * (segments + 1))

@@ -262,8 +262,19 @@ private fun ModelStage(model: SplatModel) {
     // 照片卡片阶段：把画廊/浏览器/生成工作台都收起来，避免挡住卡片；
     // 退出模型（onExit）时再统一恢复。
     LaunchedEffect(model.id) {
-        delay(900)   // 等 Stage 真正打开，minimize 才有效
-        hideOtherWindows(navigator)
+        // Stage 注册有延迟，single-shot 900ms 经常还没开好；
+        // 改成重试，直到画廊真的收起来为止（最多约 3 秒）。
+        delay(700)
+        var hidden = false
+        var tries = 0
+        while (!hidden && tries < 8) {
+            hidden = hideOtherWindows(navigator)
+            if (!hidden) {
+                delay(350)
+                tries++
+            }
+        }
+        Log.i(TAG, "hide windows done hidden=$hidden tries=$tries")
     }
 
     LaunchedEffect(model.id) {
@@ -595,7 +606,8 @@ private fun ModelStage(model: SplatModel) {
 
 
 /** 卡片阶段隐藏其它窗口（窗口层永远盖在 3D 之上，不收起会挡住照片卡片）。 */
-private fun hideOtherWindows(navigator: com.pico.spatial.ui.platform.containers.SpatialNavigator) {
+private fun hideOtherWindows(navigator: com.pico.spatial.ui.platform.containers.SpatialNavigator): Boolean {
+    var galleryHidden = false
     listOf(
         SplatCatalog.BROWSER_CONTAINER_ID,
         SplatCatalog.UPLOAD_CONTAINER_ID,
@@ -604,11 +616,12 @@ private fun hideOtherWindows(navigator: com.pico.spatial.ui.platform.containers.
         val ok = runCatching { navigator.minimizeWindowContainer(id) }.getOrElse { false }
         // 只有真正隐藏成功的才记下来，退出时恢复它
         if (ok) SpaceMode.rememberHidden(id)
+        if (ok && id == GALLERY_CONTAINER_ID) galleryHidden = true
         Log.i(TAG, "hide window $id = $ok")
     }
-    if (runCatching { navigator.minimizeWindowContainer() }.getOrElse { false }) {
-        SpaceMode.rememberHidden(GALLERY_CONTAINER_ID)
-    }
+    // 去掉了无参 minimizeWindowContainer()：Stage 没注册时它收的是"当前窗口"，
+    // 也就是画廊自己，卡片会整页消失。画廊已经按 id 收过一次。
+    return galleryHidden
 }
 
 /** 退出模型时把之前隐藏的窗口恢复回去。 */

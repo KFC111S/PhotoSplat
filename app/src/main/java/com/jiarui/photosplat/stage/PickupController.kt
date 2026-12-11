@@ -2,6 +2,7 @@ package com.jiarui.photosplat.stage
 
 import android.util.Log
 import com.jiarui.photosplat.data.DebugFlags
+import com.jiarui.photosplat.data.SfxPlayer
 import com.pico.spatial.core.ecs.Entity
 import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.MeshInstancesResource
@@ -156,6 +157,8 @@ internal class PickupController(
         state.phase = PickupPhase.REVEAL
         state.revealStart = now
         state.revealFrom = palm
+        // 松手放大出现：进入 REVEAL 的那一帧播一次；REVEAL 分支运行后不会再调用 startReveal
+        SfxPlayer.play("model_reveal")
         val pose = hmd.latestData.hmdPose
         if (pose.position != Vector3.ZERO) {
             host.reanchor(
@@ -281,6 +284,8 @@ internal class PickupController(
                     st.cardBack?.enabled = false
                     st.particleEntities.forEach { it.enabled = true }
                     host.setHint("粒子飞向手心…")
+                    // 只在进入 TRANSFER 的这一帧播一次（CARD 分支不会再执行）
+                    SfxPlayer.play("particle_scatter")
                     Log.i(TAG, "auto pickup start dots=${st.dots.size}")
                 } else if (palm != null && gap >= 0f) {
                     st.lastHand = now
@@ -304,6 +309,8 @@ internal class PickupController(
                         st.cardBack?.enabled = false
                         st.particleEntities.forEach { it.enabled = true }
                         host.setHint("粒子飞向手心…")
+                        // 捏合粒子化：状态切换的那一帧播一次，tick 每帧不会再进来
+                        SfxPlayer.play("particle_scatter")
                         Log.i(
                             TAG,
                             "pickup pinch gap=$gap palm=$palm dots=${st.dots.size}",
