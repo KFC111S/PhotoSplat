@@ -93,8 +93,16 @@ object SplatCatalog {
             listOf(
                 File(modelsDir, "$base.jpg"),
                 File(modelsDir, "${base}_cut.ply"),
+                File(modelsDir, "${base}_clean.ply"),
+                File(modelsDir, "${base}_cut_clean.ply"),
                 File(context.filesDir, "cuts/$base.png"),
             ).forEach { file -> if (file.isFile) file.delete() }
+            // 服务端不再自动清理老任务了，删模型时同步删掉服务端产物
+            runCatching {
+                SharpClient.deleteJob(base).onFailure {
+                    android.util.Log.w("PhotoSplat", "delete server job $base failed: ${it.message}")
+                }
+            }
             mainDeleted
         }.onFailure {
             android.util.Log.w("PhotoSplat", "delete model ${model.id} failed", it)
@@ -104,8 +112,12 @@ object SplatCatalog {
     fun generatedModels(context: Context): List<SplatModel> {
         val dir = File(context.filesDir, "models")
         val files = dir.listFiles { file ->
+            val base = file.nameWithoutExtension
             file.isFile &&
-                !file.nameWithoutExtension.endsWith("_cut") &&
+                // _cut 是切过的版本，_clean 是 SplatFilter 生成的去黑雾副本，
+                // 都不是"用户的作品"，不能各占一张卡片
+                !base.endsWith("_cut") &&
+                !base.endsWith("_clean") &&
                 (file.extension.equals("ply", true) || file.extension.equals("spz", true))
         } ?: return emptyList()
 

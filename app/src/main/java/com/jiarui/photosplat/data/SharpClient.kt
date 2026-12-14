@@ -151,6 +151,13 @@ object SharpClient {
     fun downloadEdited(editedUrl: String, dest: File): Result<File> =
         downloadUrl(BASE_URL + editedUrl, dest)
 
+    /** 删除服务端该任务的全部产物（App 里点垃圾桶时调用）。失败只记日志，不影响本地删除。 */
+    fun deleteJob(id: String): Result<Unit> = runCatching {
+        val body = JSONObject().apply { put("id", id) }
+        postJson("/v1/delete", body)
+        Unit
+    }
+
     /** 撤销该任务的所有裁切，恢复原始模型。 */
     fun resetCut(id: String): Result<Unit> = runCatching {
         val body = JSONObject().apply {
@@ -194,8 +201,12 @@ object SharpClient {
         val code = conn.responseCode
         val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.use { it.readText() }.orEmpty()
+        if (code !in 200..299) {
+            // 失败时打印完整 HTTP Code 与 error body：/v1/cut 的真实原因通常只在 body 里
+            Log.e(TAG, "$path http=$code errorBody=$text")
+            error("HTTP $code: ${text.take(500)}")
+        }
         Log.i(TAG, "$path http=$code body=${text.take(300)}")
-        if (code !in 200..299) error("HTTP $code: ${text.take(120)}")
         return text
     }
 

@@ -39,7 +39,11 @@ internal fun StagePanel(
     onExit: () -> Unit,
     onShowDirectly: () -> Unit,
     onPanelDrag: (dxMeters: Float, dyMeters: Float) -> Unit,
+    hidden: Boolean = false,
 ) {
+    // 切割模式下不渲染内容：主面板和切割面板叠在同一位置，
+    // 否则点「退出切割」会打到下面这个面板的「退出」，把浏览器窗口一起恢复出来。
+    if (hidden) return
     val density = LocalDensity.current
     val converter = LocalPhysicalLengthConverter.current
 

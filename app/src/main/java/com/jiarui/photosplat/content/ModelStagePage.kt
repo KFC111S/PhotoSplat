@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Composable
@@ -27,6 +28,7 @@ import com.jiarui.photosplat.data.ModelSelection
 import com.jiarui.photosplat.data.SharpClient
 import com.jiarui.photosplat.data.SpaceMode
 import com.jiarui.photosplat.data.SplatCatalog
+import com.jiarui.photosplat.data.SplatBounds
 import com.jiarui.photosplat.data.SplatFilter
 import com.jiarui.photosplat.data.SplatModel
 import com.jiarui.photosplat.platform.exitToSharedSpace
@@ -91,10 +93,16 @@ private const val CUT_PANEL_ID = "cut_panel"
  * 近面正好是 1.6m），所以不能按 15% 放，否则 2.14m 的半深会被推出 34cm，
  * 线看起来就浮在房间前面了。改成 2% + 5cm，既盖住边缘高斯，又几乎不推远。
  */
-private const val BOUNDS_GROW = 1.02f
+private const val BOUNDS_GROW = 1.15f
+
+/**
+ * 整体内缩系数：高斯点云外围有大量半透明发散点，getVisualBounds 会把它们算进来，
+ * 盒子容易"虚胖"。0.8 让射线更贴近实体表面（中心不变）。
+ */
+private const val BOUNDS_SHRINK = 0.8f
 
 /** 绝对余量（米）：高斯点半径一般 1~5cm，小物件也能有手感。 */
-private const val BOUNDS_MARGIN = 0.05f
+private const val BOUNDS_MARGIN = 0.02f
 
 /**
  * 默认窗口容器（拾境工作台画廊）的 id，
@@ -176,6 +184,8 @@ private fun ModelStage(model: SplatModel) {
 
     // ---- 空间切割（两点式）----
     var cutMode by remember(model.id) { mutableStateOf(false) }
+    // 退出切割后主面板的点击冷却，避免"退出切割"的松手打到主面板的"退出"
+    var panelReady by remember(model.id) { mutableStateOf(true) }
     var cutPhase by remember(model.id) { mutableStateOf(CutPhase.IDLE) }
     var cutStatus by remember(model.id) { mutableStateOf("") }
     var cutPlane by remember(model.id) { mutableStateOf<CutPlane?>(null) }
@@ -319,7 +329,7 @@ private fun ModelStage(model: SplatModel) {
         return if (d.length() < 1e-5f) forward.normalize() else d.normalize()
     }
 
-    /** 模型可视半径（Stage 空间，米），切面薄片尺寸用它。 */
+    /** 模型可视半径（Stage 空间，米）。 */
     fun currentModelRadius(): Float {
         val world = placement.size * (placement.scale * zoom)
         return maxOf(world.length() * 0.5f, 0.25f)
@@ -374,19 +384,25 @@ private fun ModelStage(model: SplatModel) {
                 cutPhase = phase
             }
 
+            override fun onCutMark2(point: Vector3?) {
+                val content = stageContent ?: return
+                cutOverlay.markPoint2(content, point)
+            }
+
             override fun onCutMark(point: Vector3?) {
                 val content = stageContent ?: return
-                if (point == null) cutOverlay.hide() else cutOverlay.markPoint(content, point)
+                // 只清切割线，包围盒线框要一直留着
+                if (point == null) cutOverlay.hideLine() else cutOverlay.markPoint(content, point)
             }
 
             override fun onCutPlane(plane: CutPlane?) {
                 cutPlane = plane
                 val content = stageContent
                 if (plane == null || content == null) {
-                    cutOverlay.hide()
+                    cutOverlay.hideLine()
                 } else {
                     cutLabels = com.jiarui.photosplat.stage.cutSideLabels(plane, gazeStageDir())
-                    cutOverlay.showPlane(content, plane, currentModelRadius())
+                    cutOverlay.showPlane(content, plane)
                 }
             }
 
@@ -402,22 +418,20 @@ private fun ModelStage(model: SplatModel) {
             status = "示例模型不支持裁切"
             return
         }
-        // 包围盒只在这里测一次：切割模式下模型不能拖动/缩放，盒子不会变。
-        // getVisualBounds 返回的是世界空间的 AABB，placement.scale 已经算在里面了；
-        // 但高斯点会往边缘发散，视觉上比标准 AABB 胖一圈，所以再外扩 15% + 2cm 兜底，
-        // 保证手/视线打到高斯点边缘时一定能和盒子相交。
-        val bounds = runCatching { entity?.getVisualBounds(null) }.getOrNull()
-        if (bounds != null) {
-            cutBoundsCenter = bounds.center
+        // 包围盒直接从 placement 推：placement 用的是 2%~98% 分位数包围盒，
+        // 已经剔掉几十米外的离群点。绝不能再调 getVisualBounds（会被离群点拉爆）。
+        val s = abs(placement.scale * zoom)
+        val halfLocal = placement.size * 0.5f
+        if (placement.size.x > 0.01f) {
+            cutBoundsCenter = modelCenterStageNow()
             cutBoundsHalfExtent = Vector3(
-                bounds.halfExtent.x * BOUNDS_GROW + BOUNDS_MARGIN,
-                bounds.halfExtent.y * BOUNDS_GROW + BOUNDS_MARGIN,
-                bounds.halfExtent.z * BOUNDS_GROW + BOUNDS_MARGIN,
+                abs(halfLocal.x) * s + BOUNDS_MARGIN,
+                abs(halfLocal.y) * s + BOUNDS_MARGIN,
+                abs(halfLocal.z) * s + BOUNDS_MARGIN,
             )
             Log.i(
                 TAG,
-                "cut bounds raw half=${bounds.halfExtent} scale=${placement.scale * zoom} " +
-                    "-> grown half=$cutBoundsHalfExtent",
+                "cut bounds from placement size=${placement.size} scale=$s -> half=$cutBoundsHalfExtent",
             )
         } else {
             val r = currentModelRadius()
@@ -428,6 +442,11 @@ private fun ModelStage(model: SplatModel) {
         cutMode = true
         cutBusy = false
         cutLabels = "保留上方" to "保留下方"
+        // 把射线实际使用的包围盒画出来，方便确认它有没有包住模型
+        // 用画切割线的同一套配方把包围盒骨架画出来（8 角点 + 12 条粗棱）
+        stageContent?.let {
+            cutOverlay.showBounds(it, cutBoundsCenter, cutBoundsHalfExtent)
+        } ?: Log.w(TAG, "bounds wire skipped: stageContent == null")
         cutController.begin()
         applyTransform()
         Log.i(TAG, "cut mode bounds center=$cutBoundsCenter half=$cutBoundsHalfExtent")
@@ -439,6 +458,13 @@ private fun ModelStage(model: SplatModel) {
         cutController.end()
         cutOverlay.hide()
         cutPlane = null
+        // 退出切割后主面板会立刻出现在同一位置，点「退出切割」的那一下松手
+        // 可能落到刚出现的主面板「退出」上 → 把浏览器窗口恢复出来。加 400ms 冷却。
+        panelReady = false
+        scope.launch {
+            delay(400)
+            panelReady = true
+        }
         applyTransform()
     }
 
@@ -501,15 +527,60 @@ private fun ModelStage(model: SplatModel) {
         Log.i(TAG, "cut model reloaded: $path")
     }
 
+    /** 撤销服务端所有裁切，并把本地原始模型重新加载回来。 */
+    fun undoCut() {
+        if (cutBusy) return
+        val jobId = cutJobId() ?: return
+        cutBusy = true
+        cutStatus = "撤销切割…"
+        scope.launch {
+            val reset = withContext(Dispatchers.IO) { SharpClient.resetCut(jobId) }
+            if (reset.isFailure) {
+                cutStatus = "撤销失败：${reset.exceptionOrNull()?.message}"
+                cutBusy = false
+                return@launch
+            }
+            val orig = File(context.filesDir, "models/$jobId.ply")
+            if (!orig.isFile) {
+                cutStatus = "本地没有原始模型文件，无法恢复"
+                cutBusy = false
+                return@launch
+            }
+            reloadModel(orig.absolutePath)
+            cutBusy = false
+            exitCutMode()
+            status = "已恢复完整模型，可以重新切割"
+        }
+    }
+
     fun applyCut(keepPositive: Boolean) {
         if (cutBusy) return
         val jobId = cutJobId() ?: return
+        val plane = cutController.plane
+        if (plane == null) {
+            Toast.makeText(context, "请先在模型上画一条切割线", Toast.LENGTH_SHORT).show()
+            cutStatus = "请先在模型上画一条切割线"
+            return
+        }
+        val span = (plane.end - plane.start).length()
+        if (!span.isFinite() || span < 0.05f) {
+            Toast.makeText(context, "两点太近，请重新画线", Toast.LENGTH_SHORT).show()
+            cutStatus = "两点太近，请重新画线"
+            Log.w(TAG, "cut rejected: span=$span p0=${plane.start} p1=${plane.end}")
+            return
+        }
         val local = cutController.toModelSpace()
         if (local == null) {
             cutStatus = "切面换算失败，重新画一次"
             return
         }
         val (pm, nm) = local
+        if (!pm.isFinite() || !nm.isFinite() || nm.length() < 1e-4f) {
+            Toast.makeText(context, "切面数据异常，请重新画线", Toast.LENGTH_SHORT).show()
+            cutStatus = "切面数据异常，请重新画线"
+            Log.w(TAG, "cut rejected: point=$pm normal=$nm len=${nm.length()}")
+            return
+        }
         cutBusy = true
         cutStatus = "切割中…"
         scope.launch {
@@ -533,11 +604,15 @@ private fun ModelStage(model: SplatModel) {
                 cutBusy = false
                 return@launch
             }
+            // 重新拉一张切完的 2D 预览图，作为「生成」窗口里 AI 二次改图的底图
+            val cutsDir = File(context.filesDir, "cuts").apply { mkdirs() }
+            val previewFile = File(cutsDir, "$jobId.png")
+            withContext(Dispatchers.IO) { SharpClient.downloadPreview(jobId, previewFile) }
             CutSession.update(
                 jobId = jobId,
                 originalPath = File(context.filesDir, "models/$jobId.ply").absolutePath,
                 cutModelPath = dest.absolutePath,
-                previewFile = CutSession.previewFile,
+                previewFile = previewFile.absolutePath,
                 title = model.title,
             )
             reloadModel(dest.absolutePath)
@@ -714,6 +789,7 @@ private fun ModelStage(model: SplatModel) {
                         }
                     },
                     onShowDirectly = { controller.showDirectly() },
+                    hidden = cutMode || !panelReady,
                     onPanelDrag = { dx, dy ->
                         panelTargetX = (panelTargetX + dx).coerceIn(-0.9f, 0.9f)
                         // 往下最多 0.3m：再低会压到 PICO 系统底栏，
@@ -725,20 +801,20 @@ private fun ModelStage(model: SplatModel) {
 
             AttachmentPanel(id = CUT_PANEL_ID) {
                 CutConfirmPanel(
-                    phase = cutPhase,
                     status = cutStatus,
                     busy = cutBusy,
                     keepLabel = cutLabels.first,
                     otherLabel = cutLabels.second,
-                    sceneHint = placement.isScene,
+                    // 只认"当前加载的这个模型是不是 _cut 版本"。
+                    // 之前查本地 <id>_cut.ply 是否存在，导致上次切过、这次打开原图也报警。
+                    alreadyCut = File(model.assetPath).nameWithoutExtension.endsWith("_cut"),
                     onKeep = { applyCut(true) },
                     onOther = { applyCut(false) },
+                    onUndoCut = { undoCut() },
                     onCancel = {
-                        if (cutPhase == CutPhase.PREVIEW) {
-                            cutController.cancel()
-                        } else {
-                            exitCutMode()
-                        }
+                        // 取消 = 清空本次 P0/P1 并退出切割模式；下次点「切割」重新开始。
+                        cutController.reset()
+                        exitCutMode()
                     },
                 )
             }
@@ -822,8 +898,35 @@ private fun ModelStage(model: SplatModel) {
                 Log.i(TAG, "${model.id} anchor eye=$eye yaw=$yaw")
 
                 val bounds = runCatching { node.getVisualBounds(null) }.getOrNull()
-                val size = bounds?.size ?: Vector3.ZERO
-                val center = bounds?.center ?: Vector3.ZERO
+                // getVisualBounds 会被几十米外的离群高斯拉爆（实测 22×25×122m），
+                // 改用 2%~98% 分位数算"看得见的那坨点"，摆放和碰撞盒都用它。
+                val robust = withContext(Dispatchers.IO) {
+                    val f = if (model.fromStorage) {
+                        runCatching { SplatFilter.ensureClean(File(model.assetPath)) }
+                            .getOrDefault(File(model.assetPath))
+                    } else {
+                        File(model.assetPath)
+                    }
+                    runCatching { SplatBounds.compute(f) }.getOrNull()
+                }
+                val size: Vector3
+                val center: Vector3
+                if (robust != null) {
+                    size = Vector3(
+                        robust[3] - robust[0],
+                        robust[4] - robust[1],
+                        robust[5] - robust[2],
+                    )
+                    center = Vector3(
+                        (robust[0] + robust[3]) * 0.5f,
+                        (robust[1] + robust[4]) * 0.5f,
+                        (robust[2] + robust[5]) * 0.5f,
+                    )
+                    Log.i(TAG, "robust size=$size center=$center raw=${bounds?.size}")
+                } else {
+                    size = bounds?.size ?: Vector3.ZERO
+                    center = bounds?.center ?: Vector3.ZERO
+                }
                 val scale = scaleFor(size)
                 val scene = isScene(size)
 
@@ -859,7 +962,8 @@ private fun ModelStage(model: SplatModel) {
                     setPosition(eye)
                 }
                 val placed = runCatching { node.getVisualBounds(null) }.getOrNull()
-                val nearUnit = placed?.let { b ->
+                // 用分位数包围盒时直接让 offsetFor 按几何公式算，避免被虚胖的 bounds 带偏
+                val nearUnit = if (robust != null) 0f else placed?.let { b ->
                     val along = forward.x * (b.center.x - eye.x) +
                         forward.y * (b.center.y - eye.y) +
                         forward.z * (b.center.z - eye.z)
@@ -921,6 +1025,10 @@ private fun ModelStage(model: SplatModel) {
                 content.addEntity(it)
             }
 
+            // 切割覆盖层的实体必须在 initial 里就创建好：
+            // 实测运行时 addEntity 的实体不会被渲染，只有 initial 里加的才显示
+            cutOverlay.prepare(content)
+
             // 面板的位置/朝向/启用状态统一在 applyTransform 里计算
             applyTransform()
         },
@@ -939,8 +1047,15 @@ private fun hideOtherWindows(navigator: com.pico.spatial.ui.platform.containers.
     ).forEach { id ->
         // 浏览器窗口里的视频是 SurfaceView：只 minimize 的话 surface 仍可能留在空间里，
         // 上下黑边会像两块黑板挡在模型前面。浏览器直接 close，退出时再重新打开。
+        //
+        // 但 closeWindowContainer 对“本来就没开”的窗口也会成功返回，之前无条件记进隐藏列表，
+        // 导致每次退出模型都凭空弹出一个浏览器。这里必须先确认浏览器确实开着。
         val ok = if (id == SplatCatalog.BROWSER_CONTAINER_ID) {
-            runCatching { navigator.closeWindowContainer(id); true }.getOrElse { false }
+            if (SpaceMode.browserOpen) {
+                runCatching { navigator.closeWindowContainer(id); true }.getOrElse { false }
+            } else {
+                false
+            }
         } else {
             runCatching { navigator.minimizeWindowContainer(id) }.getOrElse { false }
         }

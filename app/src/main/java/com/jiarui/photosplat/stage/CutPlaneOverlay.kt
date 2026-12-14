@@ -1,5 +1,6 @@
 package com.jiarui.photosplat.stage
 
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -26,29 +27,41 @@ import com.pico.spatial.ui.design.Text
 import kotlin.math.abs
 import kotlin.math.acos
 
+private const val TAG = "PhotoSplat"
+
 /**
- * 两点定线切割的空间可视化。
+ * 切割可视化：光球 + 发光线，全部用**同一套**已验证能显示的配方
+ * （ModelEntity + 1m 立方 mesh + Unlit ADD 材质，只改 scale/quat/position）。
  *
- * - 第一次捏合：在 P0 放一个发光球；
- * - 第二次捏合：再放一个球，并在 P0–P1 之间连一条笔直的发光直线；
- * - 同时补一张极淡的薄片（透明度 0.05）暗示刀口朝向，侧看几乎不可见。
- *
- * 不画连续轨迹，也不做任何斜着的绿色大平面。
- * 实体只创建一次，之后只改变换，避免每次切割都泄漏实体。
+ * - 切割线：两端 2cm 光球 + 中间一条 8mm 亮线
+ * - 包围盒：8 个顶点 + 12 条 5cm 粗的发光棱，同样用画线的配方拼出来
  */
 internal class CutPlaneOverlay {
     private var content: SpatialViewContent? = null
     private var markA: Entity? = null
     private var markB: Entity? = null
     private var edge: Entity? = null
-    private var sheet: Entity? = null
+
+    /** 12 根包围盒棱 + 8 个角点。 */
+    private val boundsBars = ArrayList<Entity>(12)
+    private val cornerMarks = ArrayList<Entity>(8)
 
     private val boxMesh by lazy { MeshResource.createBox(Vector3(1f, 1f, 1f)) }
-    private val planeMesh by lazy { MeshResource.createPlane(1f, 1f) }
 
+    /** 起点：绿色，和终点的青色区分开，避免"到底在动哪个点"看不出来。 */
     private val markMaterial by lazy {
         UnlitMaterial.create().apply {
-            setBaseColor(Color4(0.3f, 0.95f, 1f, 1f))
+            setBaseColor(Color4(0.3f, 1f, 0.45f, 1f))
+            setCullingMode(MaterialCullingMode.NONE)
+            setBlendingMode(BlendingMode.ADD)
+            setDepthWrite(false)
+        }
+    }
+
+    /** 终点：青色。 */
+    private val markMaterial2 by lazy {
+        UnlitMaterial.create().apply {
+            setBaseColor(Color4(0.25f, 0.95f, 1f, 1f))
             setCullingMode(MaterialCullingMode.NONE)
             setBlendingMode(BlendingMode.ADD)
             setDepthWrite(false)
@@ -57,24 +70,28 @@ internal class CutPlaneOverlay {
 
     private val edgeMaterial by lazy {
         UnlitMaterial.create().apply {
-            setBaseColor(Color4(0.6f, 1f, 1f, 1f))
+            setBaseColor(Color4(0.25f, 0.95f, 1f, 1f))
             setCullingMode(MaterialCullingMode.NONE)
             setBlendingMode(BlendingMode.ADD)
             setDepthWrite(false)
         }
     }
 
-    private val sheetMaterial by lazy {
+    private val boundsMaterial by lazy {
         UnlitMaterial.create().apply {
-            // 极淡：只提示刀口位置，不遮挡模型
-            setBaseColor(Color4(0.3f, 0.9f, 1f, 0.05f))
+            setBaseColor(Color4(0.1f, 0.9f, 0.6f, 1f))
             setCullingMode(MaterialCullingMode.NONE)
-            setBlendingMode(BlendingMode.TRANSPARENT)
+            setBlendingMode(BlendingMode.ADD)
             setDepthWrite(false)
         }
     }
 
-    /** 第一次捏合后只放一个球；传 null 清掉。 */
+    fun prepare(host: SpatialViewContent) {
+        ensure(host)
+        Log.i(TAG, "overlay prepared bars=${boundsBars.size} corners=${cornerMarks.size}")
+    }
+
+    /** 第一次捏合：只放起点光球。 */
     fun markPoint(host: SpatialViewContent, point: Vector3?) {
         ensure(host)
         markA?.let { e ->
@@ -86,13 +103,24 @@ internal class CutPlaneOverlay {
         }
         markB?.enabled = false
         edge?.enabled = false
-        sheet?.enabled = false
     }
 
-    /** 第二次捏合后：两个球 + 一条笔直发光线 + 极淡薄片。 */
-    fun showPlane(host: SpatialViewContent, plane: CutPlane, radius: Float) {
+    /** 终点的实时候选点：只动第二个光球，不影响已记录的起点。 */
+    fun markPoint2(host: SpatialViewContent, point: Vector3?) {
         ensure(host)
+        markB?.let { e ->
+            e.enabled = point != null
+            if (point != null) e.transform().apply {
+                setPosition(point)
+                setScaleVector(Vector3(MARK_SIZE, MARK_SIZE, MARK_SIZE))
+            }
+        }
+        if (point == null) edge?.enabled = false
+    }
 
+    /** 第二次捏合：两个光球 + 一条发光直线。 */
+    fun showPlane(host: SpatialViewContent, plane: CutPlane) {
+        ensure(host)
         markA?.let { e ->
             e.enabled = true
             e.transform().apply {
@@ -107,7 +135,6 @@ internal class CutPlaneOverlay {
                 setScaleVector(Vector3(MARK_SIZE, MARK_SIZE, MARK_SIZE))
             }
         }
-
         val len = distance(plane.start, plane.end).coerceAtLeast(0.05f)
         edge?.let { e ->
             e.enabled = true
@@ -117,39 +144,117 @@ internal class CutPlaneOverlay {
                 setScaleVector(Vector3(len, LINE_THICKNESS, LINE_THICKNESS))
             }
         }
-
-        val r = maxOf(radius * 1.1f, 0.30f)
-        sheet?.let { e ->
-            e.enabled = true
-            e.transform().apply {
-                setPosition(plane.point)
-                setQuaternion(quatFromTo(FORWARD, plane.normal))
-                setScaleVector(Vector3(r * 2f, r * 2f, 1f))
-            }
-        }
     }
 
-    fun hide() {
+    /**
+     * 包围盒骨架：8 个顶点各一个小方块，12 条棱各一根 5cm 粗的发光柱。
+     * 和切割线完全同一套建法，不做 depthTest / DrawOrder 之类的特殊处理。
+     */
+    fun showBounds(host: SpatialViewContent, center: Vector3, half: Vector3) {
+        ensure(host)
+
+        val corners = ArrayList<Vector3>(8)
+        for (dx in SIGNS) for (dy in SIGNS) for (dz in SIGNS) {
+            corners.add(
+                Vector3(
+                    center.x + dx * half.x,
+                    center.y + dy * half.y,
+                    center.z + dz * half.z,
+                )
+            )
+        }
+
+        var ci = 0
+        corners.forEach { c ->
+            if (ci >= cornerMarks.size) return@forEach
+            val e = cornerMarks[ci++]
+            e.enabled = true
+            e.transform().apply {
+                setPosition(c)
+                setScaleVector(Vector3(CORNER_SIZE, CORNER_SIZE, CORNER_SIZE))
+            }
+        }
+
+        val t = BOUNDS_THICKNESS
+        var bi = 0
+        fun bar(a: Vector3, b: Vector3) {
+            if (bi >= boundsBars.size) return
+            val d = b - a
+            val len = d.length()
+            if (len < 1e-4f) return
+            val e = boundsBars[bi++]
+            e.enabled = true
+            e.transform().apply {
+                setPosition((a + b) * 0.5f)
+                setQuaternion(quatFromTo(RIGHT, d.normalize()))
+                setScaleVector(Vector3(len, t, t))
+            }
+        }
+
+        val sx = half.x * 2f
+        val sy = half.y * 2f
+        val sz = half.z * 2f
+        for (dy in SIGNS) for (dz in SIGNS) {
+            bar(
+                Vector3(center.x - half.x, center.y + dy * half.y, center.z + dz * half.z),
+                Vector3(center.x + half.x, center.y + dy * half.y, center.z + dz * half.z),
+            )
+        }
+        for (dx in SIGNS) for (dz in SIGNS) {
+            bar(
+                Vector3(center.x + dx * half.x, center.y - half.y, center.z + dz * half.z),
+                Vector3(center.x + dx * half.x, center.y + half.y, center.z + dz * half.z),
+            )
+        }
+        for (dx in SIGNS) for (dy in SIGNS) {
+            bar(
+                Vector3(center.x + dx * half.x, center.y + dy * half.y, center.z - half.z),
+                Vector3(center.x + dx * half.x, center.y + dy * half.y, center.z + half.z),
+            )
+        }
+
+        Log.i(
+            TAG,
+            "BOUNDS center=(${center.x},${center.y},${center.z}) " +
+                "size=(${sx},${sy},${sz}) half=(${half.x},${half.y},${half.z})",
+        )
+        corners.forEachIndexed { idx, c ->
+            Log.i(TAG, "BOUNDS corner$idx=(${c.x},${c.y},${c.z})")
+        }
+        Log.i(TAG, "bounds wire bars=${boundsBars.count { it.enabled }} corners=${cornerMarks.count { it.enabled }}")
+    }
+
+    fun hideLine() {
         markA?.enabled = false
         markB?.enabled = false
         edge?.enabled = false
-        sheet?.enabled = false
+    }
+
+    fun hideBounds() {
+        boundsBars.forEach { it.enabled = false }
+        cornerMarks.forEach { it.enabled = false }
+    }
+
+    fun hide() {
+        hideLine()
+        hideBounds()
     }
 
     fun destroy() {
         runCatching { markA?.destroy() }
         runCatching { markB?.destroy() }
         runCatching { edge?.destroy() }
-        runCatching { sheet?.destroy() }
+        boundsBars.forEach { runCatching { it.destroy() } }
+        boundsBars.clear()
+        cornerMarks.forEach { runCatching { it.destroy() } }
+        cornerMarks.clear()
         markA = null
         markB = null
         edge = null
-        sheet = null
         content = null
     }
 
     private fun ensure(host: SpatialViewContent) {
-        if (content === host && markA != null) return
         content = host
         if (markA == null) {
             markA = ModelEntity(boxMesh, markMaterial).also {
@@ -158,7 +263,7 @@ internal class CutPlaneOverlay {
             }
         }
         if (markB == null) {
-            markB = ModelEntity(boxMesh, markMaterial).also {
+            markB = ModelEntity(boxMesh, markMaterial2).also {
                 host.addEntity(it)
                 it.enabled = false
             }
@@ -169,11 +274,17 @@ internal class CutPlaneOverlay {
                 it.enabled = false
             }
         }
-        if (sheet == null) {
-            sheet = ModelEntity(planeMesh, sheetMaterial).also {
-                host.addEntity(it)
-                it.enabled = false
-            }
+        while (boundsBars.size < 12) {
+            val e = ModelEntity(boxMesh, boundsMaterial)
+            host.addEntity(e)
+            e.enabled = false
+            boundsBars.add(e)
+        }
+        while (cornerMarks.size < 8) {
+            val e = ModelEntity(boxMesh, markMaterial)
+            host.addEntity(e)
+            e.enabled = false
+            cornerMarks.add(e)
         }
     }
 
@@ -183,9 +294,16 @@ internal class CutPlaneOverlay {
         }
 
     private companion object {
-        const val LINE_THICKNESS = 0.009f
-        const val MARK_SIZE = 0.032f
-        val FORWARD = Vector3(0f, 0f, 1f)
+        const val LINE_THICKNESS = 0.008f
+        const val MARK_SIZE = 0.020f
+
+        /** 包围盒棱的粗细（米）：够粗，站在哪儿都能看到局部。 */
+        const val BOUNDS_THICKNESS = 0.05f
+
+        /** 角点小方块大小（米）。 */
+        const val CORNER_SIZE = 0.08f
+
+        val SIGNS = listOf(-1f, 1f)
         val RIGHT = Vector3(1f, 0f, 0f)
     }
 }
@@ -229,17 +347,17 @@ internal fun cutSideLabels(plane: CutPlane, gaze: Vector3): Pair<String, String>
     }
 }
 
-/** 切割模式下的悬浮面板。IDLE/WAITING_P1 只显示提示，PREVIEW 才出三个按钮。 */
+/** 切割确认面板：保留哪一侧 + 撤销 + 取消。 */
 @androidx.compose.runtime.Composable
 internal fun CutConfirmPanel(
-    phase: CutPhase,
     status: String,
     busy: Boolean,
     keepLabel: String,
     otherLabel: String,
-    sceneHint: Boolean,
+    alreadyCut: Boolean,
     onKeep: () -> Unit,
     onOther: () -> Unit,
+    onUndoCut: () -> Unit,
     onCancel: () -> Unit,
 ) {
     Column(
@@ -248,31 +366,24 @@ internal fun CutConfirmPanel(
             .padding(horizontal = 26.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            if (phase == CutPhase.PREVIEW) "确认切割" else "两点切割",
-            fontSize = 30.sp,
-            color = Color(0xFF8CE0A0),
-        )
+        Text("确认切割", fontSize = 30.sp, color = Color(0xFF8CE0A0))
         Text(status, fontSize = 20.sp, color = Color(0xCCFFFFFF))
-
-        if (sceneHint) {
+        if (alreadyCut) {
             Text(
-                "提示：当前模型为场景模型，切割线基于空间包围盒绘制",
+                "⚠ 模型已经切过，再切可能没有效果",
                 fontSize = 16.sp,
-                color = Color(0x99FFD27A),
+                color = Color(0xFFFF9F6B),
             )
         }
-
-        if (phase == CutPhase.PREVIEW) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { if (!busy) onKeep() }) { Text(keepLabel, fontSize = 20.sp) }
-                Button(onClick = { if (!busy) onOther() }) { Text(otherLabel, fontSize = 20.sp) }
-            }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(onClick = { if (!busy) onKeep() }) { Text(keepLabel, fontSize = 20.sp) }
+            Button(onClick = { if (!busy) onOther() }) { Text(otherLabel, fontSize = 20.sp) }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = { if (!busy) onCancel() }) {
-                Text(if (phase == CutPhase.PREVIEW) "取消" else "退出切割", fontSize = 20.sp)
+            if (alreadyCut) {
+                Button(onClick = { if (!busy) onUndoCut() }) { Text("撤销切割", fontSize = 20.sp) }
             }
+            Button(onClick = { if (!busy) onCancel() }) { Text("取消", fontSize = 20.sp) }
         }
     }
 }

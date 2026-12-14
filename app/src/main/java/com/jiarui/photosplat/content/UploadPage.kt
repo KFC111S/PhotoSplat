@@ -129,6 +129,7 @@ fun UploadPage() {
         val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(path) }
         if (bmp != null) {
             UploadSession.set(bmp, path)
+            editedBitmap = null
             status = "已载入浏览器截图，点「生成 3D」开始重建"
         } else {
             status = "截图读取失败"
@@ -145,6 +146,7 @@ fun UploadPage() {
         }
         if (bmp != null) {
             UploadSession.set(bmp, uri.toString())
+            editedBitmap = null
             status = "已选择照片，点「生成 3D」开始重建"
         } else {
             status = "照片读取失败，请换一张再试"
@@ -259,9 +261,25 @@ fun UploadPage() {
                 val canvas = android.graphics.Canvas(flat)
                 canvas.drawColor(android.graphics.Color.WHITE)
                 canvas.drawBitmap(bitmap, 0f, 0f, null)
+
+                // 关键：服务端 predict_fast 内部会把长边压到 1536 再推理，
+                // 所以上传 2560 的原图纯属浪费带宽。先缩到 1536 再压 JPEG(95)，
+                // 体积从 6~7 MB 降到 200 KB 左右，上传时间几乎归零。
+                val maxSide = 1536
+                val longest = maxOf(flat.width, flat.height)
+                val scaled = if (longest > maxSide) {
+                    val k = maxSide.toFloat() / longest
+                    Bitmap.createScaledBitmap(
+                        flat,
+                        (flat.width * k).toInt().coerceAtLeast(1),
+                        (flat.height * k).toInt().coerceAtLeast(1),
+                        true,
+                    )
+                } else {
+                    flat
+                }
                 java.io.ByteArrayOutputStream().use { out ->
-                    // 上传用无损 PNG：JPEG 的 8x8 压缩块会在重建后放大成"细节缺失"
-                    flat.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 95, out)
                     out.toByteArray()
                 }
             }
@@ -426,22 +444,21 @@ fun UploadPage() {
             status = "先写一句想要的效果，例如：变成水彩画风格"
             return
         }
+        // AI 生图不依赖已生成的 3D 任务：有底图就能跑
         val id = editJobId
-        if (id == null) {
-            status = "先上传照片并生成 3D，或先做一次切割"
-            return
-        }
-        val usingCut = CutSession.jobId == id && CutSession.previewFile != null
+        val usingCut = id != null && CutSession.jobId == id && CutSession.previewFile != null
         // 切割底图 → 当前底图 → 生成时保存的原图，逐级兜底
         val cutSource = if (usingCut) cutBitmap ?: cutPreview else null
-        val sourceBitmap = cutSource ?: preview ?: runCatching {
-            BitmapFactory.decodeFile(File(context.filesDir, "models/$id.jpg").absolutePath)
-        }.onFailure { Log.w(TAG, "load base image failed: ${it.message}") }.getOrNull()
+        val sourceBitmap = cutSource ?: preview ?: (id?.let { jid ->
+            runCatching {
+                BitmapFactory.decodeFile(File(context.filesDir, "models/$jid.jpg").absolutePath)
+            }.onFailure { Log.w(TAG, "load base image failed: ${it.message}") }.getOrNull()
+        })
         if (sourceBitmap == null) {
-            status = "没有可用的改图底图，请重新选择照片"
+            status = "没有可用的底图，请先选择照片或用最新截图"
             return
         }
-        if (preview == null) UploadSession.set(sourceBitmap, "models/$id.jpg")
+        if (preview == null) UploadSession.set(sourceBitmap, "models/ai.jpg")
         editBusy = true
         editStartedAt = System.currentTimeMillis()
         editSeconds = 0
@@ -458,17 +475,18 @@ fun UploadPage() {
                 return@launch
             }
             editedBitmap = styled
-            if (cloudError != null) {
-                status = "云端改图失败，已用本地滤镜兜底；正在重建新场景…"
+            // AI 生图只出图，不自动重建；原图保持不动，结果单独放在「AI 改图」里。
+            // 「生成 3D」会优先使用 editedBitmap。
+            status = if (cloudError != null) {
+                "云端改图失败，已用本地滤镜兜底；可点「生成 3D」重建"
             } else {
-                status = "云端改图完成，正在重建新场景…"
+                "AI 生图完成，可点「生成 3D」重建"
             }
             CutSession.clear()
             cutMode = false
             cutBitmap = null
             cutStatus = ""
             editBusy = false
-            startFrom(styled, "AI改图")
         }
     }
 
@@ -575,7 +593,7 @@ fun UploadPage() {
                 decorationBox = { inner ->
                     if (prompt.isEmpty()) {
                         Text(
-                            "描述想要的效果，例如：变成水彩画风格",
+                            "描述想要的效果，例如：变成水墨画风格",
                             fontSize = 20.sp,
                             color = Color(0x66FFFFFF),
                         )
@@ -595,8 +613,8 @@ fun UploadPage() {
                     Text("切割", fontSize = 20.sp)
                 }
             }
-            Button(onClick = { startEdit() }, enabled = !editBusy) {
-                Text(if (editBusy) "改图中…" else "AI 改图并生成", fontSize = 20.sp)
+            Button(onClick = { startEdit() }, enabled = !editBusy && !busy) {
+                Text(if (editBusy) "生图中…" else "AI 生图", fontSize = 20.sp)
             }
         }
 
@@ -630,14 +648,12 @@ fun UploadPage() {
                 }) { Text("用最新截图", fontSize = 20.sp) }
                 Button(
                     onClick = {
-                        val bmp = preview
+                        // 有 AI 改图结果就重建它，否则重建原图
+                        val bmp = editedBitmap ?: preview
                         if (bmp == null) {
                             status = "请先选择照片"
-                        } else if (!uploadController.isStyling && !busy) {
-                            // 后台先跑风格化，结果直接接上真实重建，界面不额外提示
-                            uploadController.startStyling(bmp, prompt) { styled ->
-                                startFrom(styled, pickedName)
-                            }
+                        } else if (!busy) {
+                            startFrom(bmp, if (editedBitmap != null) "AI改图" else pickedName)
                         }
                     },
                 ) { Text(if (busy || uploadController.isStyling) "处理中…" else "生成 3D", fontSize = 20.sp) }
