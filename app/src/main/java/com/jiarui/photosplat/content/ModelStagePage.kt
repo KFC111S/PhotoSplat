@@ -468,6 +468,15 @@ private fun ModelStage(model: SplatModel) {
         applyTransform()
     }
 
+    // 从「生成」窗口点「切割」跳进来：模型加载好后直接展开并进入空间切割
+    LaunchedEffect(entity, stageContent) {
+        if (entity == null || stageContent == null) return@LaunchedEffect
+        if (!ModelSelection.consumeCut()) return@LaunchedEffect
+        if (!revealed) controller.showDirectly()
+        delay(250)
+        enterCutMode()
+    }
+
     /** 用下载好的 _cut.ply 原地换模型：沿用旧 placement，模型不会缩放或漂移。 */
     suspend fun reloadModel(path: String) {
         val content = stageContent ?: return

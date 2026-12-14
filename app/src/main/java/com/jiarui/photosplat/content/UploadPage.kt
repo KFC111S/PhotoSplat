@@ -59,6 +59,7 @@ import com.jiarui.photosplat.data.CutSession
 import com.jiarui.photosplat.data.ImageToImageRepository
 import com.jiarui.photosplat.data.ModelSelection
 import com.jiarui.photosplat.data.SharpClient
+import com.jiarui.photosplat.data.SpaceMode
 import com.jiarui.photosplat.data.SplatCatalog
 import com.jiarui.photosplat.data.UploadController
 import com.jiarui.photosplat.data.UploadSession
@@ -68,6 +69,8 @@ import com.jiarui.photosplat.platform.findActivity
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.pico.spatial.ui.platform.containers.OpenStageResult
+import com.pico.spatial.ui.platform.containers.StageStyle
 import java.io.File
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
@@ -150,6 +153,41 @@ fun UploadPage() {
             status = "已选择照片，点「生成 3D」开始重建"
         } else {
             status = "照片读取失败，请换一张再试"
+        }
+    }
+
+    /**
+     * 「生成」窗口的「切割」：不再进旧的 2D 图片画线，而是打开模型 Stage，
+     * 并让 Stage 自动展开模型、进入新的空间两点切割。
+     */
+    fun openModelCut(id: String) {
+        val ply = File(context.filesDir, "models/$id.ply").takeIf { it.isFile }
+            ?: File(context.filesDir, "models/${id}_cut.ply").takeIf { it.isFile }
+        if (ply == null) {
+            status = "找不到模型文件，请先生成 3D"
+            return
+        }
+        val bundle = Bundle().apply {
+            putString("modelPath", ply.absolutePath)
+            putString("modelTitle", cutTitle.ifBlank { "我的重建" })
+        }
+        ModelSelection.requestCut()
+        ModelSelection.select(bundle)
+        scope.launch {
+            if (!ModelSelection.stageOpen) {
+                val result = runCatching {
+                    navigator.openStage(SplatCatalog.STAGE_ID, StageStyle.Mixed, bundle)
+                }.getOrNull()
+                if (result !is OpenStageResult.Allowed) {
+                    // 没打开成功就撤销一次性切割标记，避免下次正常进模型时误进切割
+                    ModelSelection.consumeCut()
+                    status = "空间暂时无法打开，请稍后再试"
+                    return@launch
+                }
+            }
+            // 让出视野给模型 Stage；退出模型时由 Stage 统一恢复
+            runCatching { navigator.minimizeWindowContainer(SplatCatalog.UPLOAD_CONTAINER_ID) }
+            SpaceMode.rememberHidden(SplatCatalog.UPLOAD_CONTAINER_ID)
         }
     }
 
@@ -607,7 +645,7 @@ fun UploadPage() {
             )
             if (!cutMode) {
                 Button(
-                    onClick = { editJobId?.let { enterCut(it) } },
+                    onClick = { editJobId?.let { openModelCut(it) } },
                     enabled = editJobId != null && !cutBusy && !editBusy,
                 ) {
                     Text("切割", fontSize = 20.sp)

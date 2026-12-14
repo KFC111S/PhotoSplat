@@ -23,8 +23,22 @@ object ModelSelection {
     /** 模型 Stage 当前是否处于打开状态（由 Stage 内容维护）。 */
     var stageOpen by mutableStateOf(false)
 
+    /** 一次性标记：Stage 打开/切换模型后自动进入空间切割。 */
+    private var pendingCut = false
+
     fun select(bundle: Bundle) {
         this.bundle = bundle
         sessionId++
+    }
+
+    /** 「生成」窗口点「切割」时置位，Stage 加载完模型后消费。 */
+    fun requestCut() {
+        pendingCut = true
+    }
+
+    fun consumeCut(): Boolean {
+        val value = pendingCut
+        pendingCut = false
+        return value
     }
 }
