@@ -936,6 +936,13 @@ private fun ModelStage(model: SplatModel) {
                     size = bounds?.size ?: Vector3.ZERO
                     center = bounds?.center ?: Vector3.ZERO
                 }
+                // 扁平模型（如整页网页截图）把 100 万点堆在薄平面上，标准渲染 overdraw
+                // 爆表会卡死；这类模型强制开性能模式，正常立体模型维持标准渲染避免闪烁。
+                // 阈值 0.25：区分本次卡死的截图模型(≈0.17)与正常的立体场景(≈0.29)。
+                val flatness = size.z / maxOf(size.x, size.y, 0.001f)
+                val isFlat = flatness < 0.25f && size.x > 0f && size.y > 0f
+                splat.enablePerformanceMode = isFlat
+                Log.i(TAG, "$model.id flatness=$flatness isFlat=$isFlat perfMode=$isFlat size=$size")
                 val scale = scaleFor(size)
                 val scene = isScene(size)
 
