@@ -3,6 +3,7 @@ package com.jiarui.photosplat.data
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.pico.spatial.core.ecs.Entity
@@ -34,6 +35,10 @@ object BubbleController {
 
     /** 交给 UploadPage 的待处理图片路径；UploadPage 消费后清空。 */
     var pendingImagePath: String? = null
+        private set
+
+    /** 每次有新截图写入就自增，UploadPage 靠它触发加载（窗口已存在时也能刷新）。 */
+    var pendingRevision by mutableIntStateOf(0)
         private set
 
     /**
@@ -113,6 +118,7 @@ object BubbleController {
 
             android.util.Log.i("PhotoSplat", "bubble image saved: ${saved.absolutePath}")
             pendingImagePath = saved.absolutePath
+            pendingRevision++
             // 图片保存已经完成；让炸开动画先播完再弹上传窗口，避免窗口抢戏
             delay(220)
             endBurst()

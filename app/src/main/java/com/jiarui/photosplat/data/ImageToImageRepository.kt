@@ -21,8 +21,8 @@ import org.json.JSONObject
 
 private const val TAG = "PhotoSplat"
 
-/** 本机 SHARP 服务上的 img2img 代理（Key 只在服务端，App 不持有）。 */
-private const val IMG2IMG_URL = "http://192.168.5.61:8765/v1/img2img"
+/** 服务上的 img2img 代理（Key 只在服务端，App 不持有）。地址来自统一配置，和 SHARP 同一服务。 */
+private val img2imgUrl: String get() = ApiConfig.fullUrl("/v1/img2img")
 
 /**
  * 图文生图（AI 改图）数据源。
@@ -66,7 +66,7 @@ object ImageToImageRepository {
             if (removeBg) put("remove_bg", true)
         }.toString().toByteArray()
 
-        val conn = (URL(IMG2IMG_URL).openConnection() as HttpURLConnection).apply {
+        val conn = (URL(img2imgUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
             // 服务端最长轮询 180s，读超时要比它长

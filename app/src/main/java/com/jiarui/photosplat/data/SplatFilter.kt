@@ -38,7 +38,9 @@ object SplatFilter {
             for (j in marker.indices) if (bytes[i + j] != marker[j]) { hit = false; break }
             if (hit) {
                 headEnd = i + marker.size
-                while (headEnd < bytes.size && (bytes[headEnd] == '\n'.code.toByte() || bytes[headEnd] == '\r'.code.toByte())) headEnd++
+                // 只吃掉 end_header 自身的换行（LF 或 CRLF）：二进制数据首字节可能是 0x0A/0x0D，不能被当作换行跳过
+                if (headEnd < bytes.size && bytes[headEnd] == '\r'.code.toByte()) headEnd++
+                if (headEnd < bytes.size && bytes[headEnd] == '\n'.code.toByte()) headEnd++
                 break
             }
         }

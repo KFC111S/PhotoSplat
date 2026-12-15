@@ -15,7 +15,8 @@ private const val TAG = "PhotoSplat"
  * PLY 可以直接交给 PICO Spatial SDK 的 GaussianSplattingResource 加载，不用在设备上转 spz。
  */
 object SharpClient {
-    const val BASE_URL = "http://192.168.5.61:8765"
+    /** 服务地址来自统一配置（本地默认值 / 启动时 adb 覆盖）；保留此属性名，调用点无需改动。 */
+    val BASE_URL: String get() = ApiConfig.baseUrl
 
     /** 上传 JPEG，返回任务 id。连接失败时自动重试，避免服务器刚重启时偶发失败。 */
     fun generate(jpeg: ByteArray): Result<String> = runCatching {

@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.jiarui.photosplat.data.BubbleController
+import com.jiarui.photosplat.data.ModelSelection
 import com.jiarui.photosplat.data.SpaceMode
 import com.jiarui.photosplat.platform.exitToSharedSpace
 import com.jiarui.photosplat.platform.captureWindow
@@ -126,8 +127,12 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
     DisposableEffect(Unit) {
         SpaceMode.onBrowserOpened()
         onDispose {
-            SpaceMode.onBrowserClosed()
             shutter.release()
+            // 模型 Stage 打开时会主动 close 浏览器窗口（hideOtherWindows）。
+            // 这时 onDispose 不能再把应用踢回共享空间，否则刚打开的 ModelStage 会被立刻关掉，
+            // 表现就是“截图生成后直接闪退回桌面”。
+            if (ModelSelection.stageOpen) return@onDispose
+            SpaceMode.onBrowserClosed()
             if (SpaceMode.gestureMode) {
                 SpaceMode.exit()
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {

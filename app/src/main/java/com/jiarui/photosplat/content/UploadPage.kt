@@ -126,13 +126,24 @@ fun UploadPage() {
         ?.takeIf { activeId == null || it == activeId }
         ?: activeId
 
-    // 浏览器气泡带过来的截图：进页面就自动加载成预览
-    LaunchedEffect(Unit) {
+    // 新图替换底图时，把上一张图留下的切割结果 / AI 改图状态全部清掉
+    fun resetDerivedForNewImage() {
+        editedBitmap = null
+        CutSession.clear()
+        cutMode = false
+        cutBusy = false
+        cutBitmap = null
+        cutStatus = ""
+        cutTitle = ""
+    }
+
+    // 浏览器气泡带过来的截图：进页面或收到新截图时自动加载成预览
+    LaunchedEffect(BubbleController.pendingRevision) {
         val path = BubbleController.consumePendingImage() ?: return@LaunchedEffect
         val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(path) }
         if (bmp != null) {
             UploadSession.set(bmp, path)
-            editedBitmap = null
+            resetDerivedForNewImage()
             status = "已载入浏览器截图，点「生成 3D」开始重建"
         } else {
             status = "截图读取失败"
@@ -149,7 +160,7 @@ fun UploadPage() {
         }
         if (bmp != null) {
             UploadSession.set(bmp, uri.toString())
-            editedBitmap = null
+            resetDerivedForNewImage()
             status = "已选择照片，点「生成 3D」开始重建"
         } else {
             status = "照片读取失败，请换一张再试"

@@ -240,7 +240,10 @@ internal class CutGestureController(
             // 松手瞬间手型变化会让射线打空，用 0.8s 内的最后一个有效候选点
             val hit = if (now - aimAt <= RELEASE_GRACE_MS) aimHit else null
             aimHit = null
-            armed = false
+            // 落点后保持 armed=true：falling 本身就是明确的松手边沿，aimHit 已清空，
+            // 下一次「捏→松」应立即能落第二个点。之前这里设 false，要再等连续松开
+            // ARM_FRAMES 帧才重新蓄力；同一只手快速操作时松开帧不够，第二个点放不了，
+            // 只有换手（动作慢、松开帧够）才行——这正是「必须左右手交替」的根因。
             when (phase) {
                 CutPhase.IDLE -> {
                     if (hit == null) {
