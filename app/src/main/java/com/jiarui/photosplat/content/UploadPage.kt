@@ -546,6 +546,11 @@ fun UploadPage() {
         Text("拾境工作台 · 生成", fontSize = 36.sp, color = Color.White)
         // 风格化期间沿用原来的状态行文案，不额外增加元素
         Text(if (uploadController.isStyling) "上传中…" else status, fontSize = 18.sp, color = Color(0xFF8CE0A0))
+        Text(
+            "建议使用人物占画面较大、近景/特写照片，头部细节更清晰",
+            fontSize = 16.sp,
+            color = Color(0xFFB0B0B8),
+        )
 
         // 高斯重建给出阶段进度，云端改图没有阶段信息，用不确定进度条
         if (busy || editBusy) {
