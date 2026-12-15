@@ -68,6 +68,11 @@ fun OkGestureDetector(
         val states = mutableMapOf<String, HandState>()
         var lastLoggedState = -1
         var lastLog = 0L
+        // 手部追踪丢失时 provider.latestData 会一直返回最后一帧旧姿态，
+        // 必须检测数据是否还在更新，否则会拿着冻结姿态误判且手势永远无法恢复。
+        var lastData: Any? = null
+        var lastDataAt = 0L
+        var staleLogged = false
 
         while (true) {
             val state = hands.supportState.value
@@ -78,6 +83,21 @@ fun OkGestureDetector(
 
             val now = System.currentTimeMillis()
             val data = hands.latestData
+            if (data != lastData) {
+                lastData = data
+                lastDataAt = now
+                staleLogged = false
+            }
+            if (now - lastDataAt > 600L) {
+                if (!staleLogged) {
+                    staleLogged = true
+                    states.clear()
+                    Log.i(TAG, "hand tracking stale (>600ms), gesture state reset")
+                }
+                currentHold?.invoke(0f)
+                delay(30)
+                continue
+            }
             val tracked = listOfNotNull(
                 data.right?.takeIf { it.isTracked() }?.let { "R" to it },
                 data.left?.takeIf { it.isTracked() }?.let { "L" to it },

@@ -75,8 +75,9 @@ private const val DESKTOP_UA =
 private const val JS_VIDEO_FRAME = """
 (function(){
   var vw = window.innerWidth, vh = window.innerHeight;
+  // 注意：暂停的视频也要能截，不能过滤 paused；
+  // 只过滤掉没有可用画面（videoWidth/Height=0）或不在视口内的预览卡片。
   var vids = [].slice.call(document.querySelectorAll('video')).filter(function(v){
-    if (v.paused || v.ended) { return false; }
     if (!(v.videoWidth > 0 && v.videoHeight > 0)) { return false; }
     var r = v.getBoundingClientRect();
     if (!(r.height > 0 && r.width > 0)) { return false; }
@@ -87,7 +88,12 @@ private const val JS_VIDEO_FRAME = """
     return overlapW * overlapH > 0.15 * vw * vh;
   });
   if (!vids.length) { return ''; }
-  vids.sort(function(a, b){ return b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight; });
+  // 正在播放的优先；暂停/结束的视频作为候选，仍有有效画面
+  vids.sort(function(a, b){
+    var pa = (a.paused || a.ended) ? 0 : 1, pb = (b.paused || b.ended) ? 0 : 1;
+    if (pa !== pb) { return pb - pa; }
+    return b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight;
+  });
   var v = vids[0];
   var c = document.createElement('canvas');
   c.width = v.videoWidth; c.height = v.videoHeight;
@@ -184,6 +190,12 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
         val activity = context.findActivity()
         if (activity == null) {
             status = "截图失败：找不到窗口"
+            return
+        }
+        // 只有浏览器窗口当前获得焦点时才响应 OK 手势截图；
+        // 否则在生成窗口/其它窗口操作时也会误触发截图。
+        if (!activity.hasWindowFocus()) {
+            Log.i(TAG, "skip capture: browser window not focused")
             return
         }
         // 快门音 + 闪白立刻发生，让手势到点的反馈是即时的
