@@ -22,6 +22,7 @@ import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.Quat
 import com.pico.spatial.core.math.Vector3
+import com.jiarui.photosplat.platform.isEmulatorDevice
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.Text
 import kotlin.math.abs
@@ -39,12 +40,10 @@ private const val TAG = "PhotoSplat"
 internal class CutPlaneOverlay {
     private var content: SpatialViewContent? = null
     private var markA: Entity? = null
+    private var markAPosition: Vector3? = null
+    private var lineShownLogged = false
     private var markB: Entity? = null
     private var edge: Entity? = null
-
-    /** 12 根包围盒棱 + 8 个角点。 */
-    private val boundsBars = ArrayList<Entity>(12)
-    private val cornerMarks = ArrayList<Entity>(8)
 
     private val boxMesh by lazy { MeshResource.createBox(Vector3(1f, 1f, 1f)) }
 
@@ -77,23 +76,15 @@ internal class CutPlaneOverlay {
         }
     }
 
-    private val boundsMaterial by lazy {
-        UnlitMaterial.create().apply {
-            setBaseColor(Color4(0.1f, 0.9f, 0.6f, 1f))
-            setCullingMode(MaterialCullingMode.NONE)
-            setBlendingMode(BlendingMode.ADD)
-            setDepthWrite(false)
-        }
-    }
-
     fun prepare(host: SpatialViewContent) {
         ensure(host)
-        Log.i(TAG, "overlay prepared bars=${boundsBars.size} corners=${cornerMarks.size}")
+        Log.i(TAG, "overlay prepared")
     }
 
-    /** 第一次捏合：只放起点光球。 */
+    /** 起点 / 起点候选：只放起点光球。 */
     fun markPoint(host: SpatialViewContent, point: Vector3?) {
         ensure(host)
+        markAPosition = point
         markA?.let { e ->
             e.enabled = point != null
             if (point != null) e.transform().apply {
@@ -103,9 +94,12 @@ internal class CutPlaneOverlay {
         }
         markB?.enabled = false
         edge?.enabled = false
+        if (point != null) {
+            Log.i(TAG, "cut overlay markPoint p=(${fmt(point)})")
+        }
     }
 
-    /** 终点的实时候选点：只动第二个光球，不影响已记录的起点。 */
+    /** 终点的实时候选点：第二个光球 + 起点到候选点的实时连线，不动已记录的起点。 */
     fun markPoint2(host: SpatialViewContent, point: Vector3?) {
         ensure(host)
         markB?.let { e ->
@@ -115,7 +109,27 @@ internal class CutPlaneOverlay {
                 setScaleVector(Vector3(MARK_SIZE, MARK_SIZE, MARK_SIZE))
             }
         }
-        if (point == null) edge?.enabled = false
+        val a = markAPosition
+        val b = point
+        // 起点光球保持可见（防止其它路径调用 hideLine 后只剩终点/连线）
+        if (a != null) markA?.enabled = true
+        val len = if (a != null && b != null) distance(a, b) else 0f
+        edge?.let { e ->
+            if (a == null || b == null || len < 0.04f) {
+                e.enabled = false
+            } else {
+                e.enabled = true
+                e.transform().apply {
+                    setPosition((a + b) * 0.5f)
+                    setQuaternion(quatFromTo(RIGHT, (b - a).normalize()))
+                    setScaleVector(Vector3(len, LINE_THICKNESS, LINE_THICKNESS))
+                }
+                if (!lineShownLogged) {
+                    lineShownLogged = true
+                    Log.i(TAG, "cut overlay line on len=${fmtLen(len)}")
+                }
+            }
+        }
     }
 
     /** 第二次捏合：两个光球 + 一条发光直线。 */
@@ -146,108 +160,26 @@ internal class CutPlaneOverlay {
         }
     }
 
-    /**
-     * 包围盒骨架：8 个顶点各一个小方块，12 条棱各一根 5cm 粗的发光柱。
-     * 和切割线完全同一套建法，不做 depthTest / DrawOrder 之类的特殊处理。
-     */
-    fun showBounds(host: SpatialViewContent, center: Vector3, half: Vector3) {
-        ensure(host)
-
-        val corners = ArrayList<Vector3>(8)
-        for (dx in SIGNS) for (dy in SIGNS) for (dz in SIGNS) {
-            corners.add(
-                Vector3(
-                    center.x + dx * half.x,
-                    center.y + dy * half.y,
-                    center.z + dz * half.z,
-                )
-            )
-        }
-
-        var ci = 0
-        corners.forEach { c ->
-            if (ci >= cornerMarks.size) return@forEach
-            val e = cornerMarks[ci++]
-            e.enabled = true
-            e.transform().apply {
-                setPosition(c)
-                setScaleVector(Vector3(CORNER_SIZE, CORNER_SIZE, CORNER_SIZE))
-            }
-        }
-
-        val t = BOUNDS_THICKNESS
-        var bi = 0
-        fun bar(a: Vector3, b: Vector3) {
-            if (bi >= boundsBars.size) return
-            val d = b - a
-            val len = d.length()
-            if (len < 1e-4f) return
-            val e = boundsBars[bi++]
-            e.enabled = true
-            e.transform().apply {
-                setPosition((a + b) * 0.5f)
-                setQuaternion(quatFromTo(RIGHT, d.normalize()))
-                setScaleVector(Vector3(len, t, t))
-            }
-        }
-
-        val sx = half.x * 2f
-        val sy = half.y * 2f
-        val sz = half.z * 2f
-        for (dy in SIGNS) for (dz in SIGNS) {
-            bar(
-                Vector3(center.x - half.x, center.y + dy * half.y, center.z + dz * half.z),
-                Vector3(center.x + half.x, center.y + dy * half.y, center.z + dz * half.z),
-            )
-        }
-        for (dx in SIGNS) for (dz in SIGNS) {
-            bar(
-                Vector3(center.x + dx * half.x, center.y - half.y, center.z + dz * half.z),
-                Vector3(center.x + dx * half.x, center.y + half.y, center.z + dz * half.z),
-            )
-        }
-        for (dx in SIGNS) for (dy in SIGNS) {
-            bar(
-                Vector3(center.x + dx * half.x, center.y + dy * half.y, center.z - half.z),
-                Vector3(center.x + dx * half.x, center.y + dy * half.y, center.z + half.z),
-            )
-        }
-
-        Log.i(
-            TAG,
-            "BOUNDS center=(${center.x},${center.y},${center.z}) " +
-                "size=(${sx},${sy},${sz}) half=(${half.x},${half.y},${half.z})",
-        )
-        corners.forEachIndexed { idx, c ->
-            Log.i(TAG, "BOUNDS corner$idx=(${c.x},${c.y},${c.z})")
-        }
-        Log.i(TAG, "bounds wire bars=${boundsBars.count { it.enabled }} corners=${cornerMarks.count { it.enabled }}")
-    }
-
     fun hideLine() {
         markA?.enabled = false
         markB?.enabled = false
         edge?.enabled = false
+        lineShownLogged = false
     }
 
-    fun hideBounds() {
-        boundsBars.forEach { it.enabled = false }
-        cornerMarks.forEach { it.enabled = false }
-    }
+    private fun fmtLen(v: Float): String = "%.3f".format(v)
+
+    private fun fmt(v: Vector3): String =
+        "%.3f,%.3f,%.3f".format(v.x, v.y, v.z)
 
     fun hide() {
         hideLine()
-        hideBounds()
     }
 
     fun destroy() {
         runCatching { markA?.destroy() }
         runCatching { markB?.destroy() }
         runCatching { edge?.destroy() }
-        boundsBars.forEach { runCatching { it.destroy() } }
-        boundsBars.clear()
-        cornerMarks.forEach { runCatching { it.destroy() } }
-        cornerMarks.clear()
         markA = null
         markB = null
         edge = null
@@ -274,18 +206,6 @@ internal class CutPlaneOverlay {
                 it.enabled = false
             }
         }
-        while (boundsBars.size < 12) {
-            val e = ModelEntity(boxMesh, boundsMaterial)
-            host.addEntity(e)
-            e.enabled = false
-            boundsBars.add(e)
-        }
-        while (cornerMarks.size < 8) {
-            val e = ModelEntity(boxMesh, markMaterial)
-            host.addEntity(e)
-            e.enabled = false
-            cornerMarks.add(e)
-        }
     }
 
     private fun Entity.transform(): TransformComponent =
@@ -297,13 +217,6 @@ internal class CutPlaneOverlay {
         const val LINE_THICKNESS = 0.008f
         const val MARK_SIZE = 0.020f
 
-        /** 包围盒棱的粗细（米）：够粗，站在哪儿都能看到局部。 */
-        const val BOUNDS_THICKNESS = 0.05f
-
-        /** 角点小方块大小（米）。 */
-        const val CORNER_SIZE = 0.08f
-
-        val SIGNS = listOf(-1f, 1f)
         val RIGHT = Vector3(1f, 0f, 0f)
     }
 }
@@ -358,6 +271,7 @@ internal fun CutConfirmPanel(
     onKeep: () -> Unit,
     onOther: () -> Unit,
     onUndoCut: () -> Unit,
+    onRedraw: () -> Unit,
     onCancel: () -> Unit,
 ) {
     Column(
@@ -368,6 +282,13 @@ internal fun CutConfirmPanel(
     ) {
         Text("确认切割", fontSize = 30.sp, color = Color(0xFF8CE0A0))
         Text(status, fontSize = 20.sp, color = Color(0xCCFFFFFF))
+        if (isEmulatorDevice()) {
+            Text(
+                "模拟器：直接点下面两个按钮，自动从中间切线",
+                fontSize = 16.sp,
+                color = Color(0xFF8CE0A0),
+            )
+        }
         if (alreadyCut) {
             Text(
                 "⚠ 模型已经切过，再切可能没有效果",
@@ -383,6 +304,7 @@ internal fun CutConfirmPanel(
             if (alreadyCut) {
                 Button(onClick = { if (!busy) onUndoCut() }) { Text("撤销切割", fontSize = 20.sp) }
             }
+            Button(onClick = { if (!busy) onRedraw() }) { Text("重新画线", fontSize = 20.sp) }
             Button(onClick = { if (!busy) onCancel() }) { Text("取消", fontSize = 20.sp) }
         }
     }

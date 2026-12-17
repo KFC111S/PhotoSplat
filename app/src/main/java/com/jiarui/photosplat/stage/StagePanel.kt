@@ -31,6 +31,8 @@ internal fun StagePanel(
     handHint: String,
     status: String,
     canCut: Boolean,
+    canSendToEdit: Boolean = false,
+    onSendToEdit: () -> Unit = {},
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
     onReset: () -> Unit,
@@ -94,6 +96,9 @@ internal fun StagePanel(
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (canCut) {
                         Button(onClick = onCut) { Text("切割", fontSize = 20.sp) }
+                    }
+                    if (canSendToEdit) {
+                        Button(onClick = onSendToEdit) { Text("去 AI 改图", fontSize = 20.sp) }
                     }
                     Button(onClick = onRecenter) { Text("重新定位", fontSize = 20.sp) }
                     Button(onClick = onExit) { Text("退出", fontSize = 20.sp) }

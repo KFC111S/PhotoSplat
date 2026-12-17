@@ -12,17 +12,7 @@ import kotlin.math.abs
 
 private const val TAG = "PhotoSplat"
 
-/** 两点定线切割的两个阶段。 */
-internal enum class CutPhase {
-    /** 等第一次捏合，定起点 P0。 */
-    IDLE,
-
-    /** 已记录 P0，等松手、移开、再捏一次定 P1。 */
-    WAITING_P1,
-
-    /** 直线已生成，等待面板确认。 */
-    PREVIEW,
-}
+internal enum class CutPhase { IDLE, DRAWING, PREVIEW }
 
 /**
  * 两点定出来的切割平面，所有向量都在 **Stage 内容空间**（root 局部空间）。
@@ -41,142 +31,106 @@ internal data class CutPlane(
 
 /** 切割手势控制器向页面要的东西，以及回写的结果。 */
 internal interface CutHost {
-    /** Stage 内容空间的参照实体（identity）。手部/眼睛的全局坐标先换算到它的局部空间。 */
     val stageRoot: Entity?
-
-    /** 高斯模型节点。切面最后要换算到它的局部空间才能发给服务端。 */
     val modelNode: Entity?
-
-    /** 眼睛位置（Stage 空间），只用于面板闸门。 */
     val eyeStage: Vector3
-
-    /** 视线方向（Stage 空间，单位向量）。只用于算切面法线。 */
     val gazeStage: Vector3
-
-    /** 碰撞盒中心（Stage 空间）。 */
     val modelBoundsCenter: Vector3
-
-    /** 碰撞盒半长（Stage 空间）。 */
     val modelBoundsHalfExtent: Vector3
-
-    /** 面板中心（Stage 空间）。在这里捏合要忽略，避免和按钮点击打架。 */
     val panelCenterStage: Vector3
 
-    fun onCutPhase(phase: CutPhase)
-
-    /** 起点标记 / 起点的实时候选点（null = 清除）。 */
     fun onCutMark(point: Vector3?)
-
-    /** 终点的实时候选点（null = 清除）。 */
     fun onCutMark2(point: Vector3?)
-
     fun onCutPlane(plane: CutPlane?)
-
     fun onCutStatus(text: String)
 }
 
 /**
- * 两点定线切割状态机。
+ * 切割画线手势：捏合 → 按住拖动 → 松手落点（只允许一只手画，左右手不互抢）。
  *
- * 关键手感：**按住时实时显示落点候选，松手才真正落点**。
- * 之前是"捏下的那一瞬间就落点"，用户很难在那一刻刚好瞄准，
- * 所以总觉得点放不准；现在可以按住 → 看着光球调整 → 松手确认。
+ * - 起笔：任一只手 gap < 1.5cm（比较严格，防误触）+ 手在模型附近（射线命中或到包围盒 < 0.5m），
+ *   立刻锁 P0，并锁定这只手；
+ * - 拖动：只用锁定手的射线更新 P1（射线打空时退化为视线平面交点继续跟手）；另一只手忽略；
+ * - 松手：锁定手 gap 连续 5 帧 > 3.5cm 才确认；锁定手短暂丢失时保持上一点、不推进松手计时；
+ * - 线长 ≥ 10cm 生成 [CutPlane]，太短取消并提示。
  *
- * 取点保持最初那版：手部射线 ∩ 碰撞盒 AABB 的进入点。
+ * 切面计算（makePlane / toModelSpace）保持不变。
  */
 internal class CutGestureController(
     private val hands: HandTrackingProvider,
     private val host: CutHost,
 ) {
-    var phase: CutPhase = CutPhase.IDLE
-        private set
-
     var plane: CutPlane? = null
         private set
 
     var active: Boolean = false
         private set
 
+    var phase: CutPhase = CutPhase.IDLE
+        private set
+
     private var p0: Vector3? = null
-    /** 正在按住拖动画线（P0 已落点，松手时生成切割线）。 */
+    private var p1: Vector3? = null
     private var dragging = false
-    private var lastPressed = false
-
-    /** 捏合锁存：按下用严格阈值，松开用宽松阈值。 */
-    private var pinchLatched = false
-
-    /** 起手蓄力：必须连续松开 ARM_FRAMES 帧才允许落点，防误触。 */
-    private var armed = false
-
-    /** 按住期间最新的**有效**候选点，松手时用它落点。 */
-    private var aimHit: Vector3? = null
-
-    /** 候选点的时间戳：松手瞬间手型会变、射线可能瞬间打空，靠它兜住。 */
-    private var aimAt = 0L
-
-    private var idleFrames = 100
-    private var phaseSince = 0L
+    /** 正在画线的手："R" / "L"；null = 尚未起笔。 */
+    private var activeSide: String? = null
+    /** 起笔时冻结的画线平面（法线 + 平面上一点）：整条线都在这一张平面上。 */
+    private var drawNormal: Vector3? = null
+    private var drawPlaneOrigin: Vector3? = null
+    /** P0 的世界 z：拖动时 P1 固定同一 z，只改 x/y。 */
+    private var drawZ: Float? = null
+    private var releaseFrames = 0
+    private var lastTickLog = 0L
+    private var lastP1Log = 0L
+    private var lastLoggedP1: Vector3? = null
+    private var lastTracking: Boolean? = null
+    private var lastPressedLog: Boolean? = null
 
     fun begin() {
         active = true
-        p0 = null
-        dragging = false
-        plane = null
-        // 进切割模式这一下是"点按钮"的捏合，手还捏着，必须先松开再蓄力
-        lastPressed = true
-        pinchLatched = false
-        armed = true
-        aimHit = null
-        idleFrames = 0
-        phaseSince = System.currentTimeMillis()
-        setPhase(CutPhase.IDLE)
-        host.onCutMark(null)
-        host.onCutMark2(null)
-        host.onCutPlane(null)
+        resetInternal()
         host.onCutStatus("按住模型上一点，拖到另一点后松手")
+        Log.i(TAG, "cut arm begin")
     }
 
     fun end() {
+        if (active) Log.i(TAG, "cut cancel reason=end")
         active = false
-        reset()
+        resetInternal()
     }
 
-    fun cancel() {
-        reset()
-        host.onCutStatus("已取消，重新按住捏合")
-    }
-
-    /**
-     * 清空本次取点与预览，回到 IDLE。
-     *
-     * 只复位切割状态，不动 [active]（由 begin/end 管理）。
-     * 取消、结束、以及下一次 begin 前都走这里，避免 phase/P0/P1/光球残留。
-     */
+    /** 清空本次取点与预览；不动 [active]。 */
     fun reset() {
+        Log.i(TAG, "cut cancel reason=reset")
+        resetInternal()
+        host.onCutStatus("已取消，请重新按住拖动")
+    }
+
+    /** 重新画线：清掉当前线和光球，留在切割模式里重新按捏拖动。 */
+    fun redraw() {
+        Log.i(TAG, "cut cancel reason=redraw")
+        resetInternal()
+        host.onCutStatus("按住模型上一点，拖到另一点后松手")
+    }
+
+    private fun resetInternal() {
         p0 = null
+        p1 = null
         dragging = false
+        activeSide = null
+        drawNormal = null
+        drawPlaneOrigin = null
+        drawZ = null
         plane = null
-        aimHit = null
-        aimAt = 0L
-        // 取消后再捏就应该立刻能看到候选点；误触由 lastPressed + aimHit=null 兜住
-        // （点按钮那一下松手时没有候选点，不会落点）。
-        armed = true
-        pinchLatched = false
-        lastPressed = true
-        idleFrames = 0
-        phaseSince = System.currentTimeMillis()
-        setPhase(CutPhase.IDLE)
+        phase = CutPhase.IDLE
+        releaseFrames = 0
+        lastLoggedP1 = null
         host.onCutMark(null)
         host.onCutMark2(null)
         host.onCutPlane(null)
     }
 
-    /**
-     * 把切面换算到模型局部坐标系。
-     *
-     * 点用 `node.convertPositionFrom(p, root)` 直接求逆（SDK 内部处理非均匀缩放和 ySign/zSign 的负号）；
-     * 法线用两点差分，避开逆转置矩阵，也不会被负缩放的方向搞反。
-     */
+    /** 把切面换算到模型局部坐标系（不变）。 */
     fun toModelSpace(): Pair<Vector3, Vector3>? {
         val p = plane ?: return null
         val node = host.modelNode ?: return null
@@ -189,95 +143,143 @@ internal class CutGestureController(
     }
 
     fun tick() {
-        if (!active || phase == CutPhase.PREVIEW) return
+        if (!active || plane != null) return
         val root = host.stageRoot ?: return
-        val data = runCatching { hands.latestData }.getOrNull() ?: return
-
-        val sample = sampleHand(data, root, if (pinchLatched) PINCH_OFF_METERS else PINCH_ON_METERS)
-        pinchLatched = sample != null
-
-        val pressed = sample != null
-        if (pressed) {
-            idleFrames = 0
-        } else {
-            idleFrames++
-            if (idleFrames >= ARM_FRAMES) armed = true
-        }
-        val falling = !pressed && lastPressed
-        lastPressed = pressed
-        if (falling) Log.i(TAG, "cut release armed=$armed dragging=$dragging hit=$aimHit phase=$phase")
-
+        val data = runCatching { hands.latestData }.getOrNull()
         val now = System.currentTimeMillis()
-        if (phase == CutPhase.IDLE && !dragging && now - phaseSince > TIMEOUT_MS) {
-            phaseSince = now
-            host.onCutStatus("按住模型上一点，拖到另一点后松手")
-        }
 
-        // ---- 按住期间：落起点并随拖动实时更新终点/切割线 ----
-        if (pressed && armed) {
-            val s = sample
-            if (s != null) {
-                val reject = gate(s)
-                if (reject != null) {
-                    host.onCutStatus(reject)
-                    if (!dragging) {
-                        aimHit = null
-                        host.onCutMark(null)
-                    }
-                } else {
-                    val hit = intersect(s.origin, s.dir)
-                    if (hit != null) {
-                        aimHit = hit
-                        aimAt = now
-                        if (!dragging) {
-                            // 按下即落起点 P0，之后按住不放继续拖
-                            p0 = hit
-                            dragging = true
-                            phaseSince = now
-                            setPhase(CutPhase.WAITING_P1)
-                            host.onCutMark(hit)
-                            host.onCutMark2(null)
-                            host.onCutPlane(null)
-                            host.onCutStatus("按住拖动到终点，松手生成切割线")
-                            Log.i(TAG, "cut drag start P0=$hit")
-                        } else {
-                            val a = p0
-                            if (a != null) {
-                                host.onCutMark2(hit)
-                                if (distance(a, hit) >= MIN_SPAN_METERS) {
-                                    makePlane(a, hit)?.let { host.onCutPlane(it) }
-                                }
-                            }
-                        }
-                    }
-                    // 打空时不清 aimHit/起点：松手瞬间手型变化可能让射线抖空，保留最后有效点
-                }
+        if (dragging) {
+            // ---- 拖动中：只认起笔那只手，另一只手不参与 ----
+            val sample = activeSide?.let { side -> sampleOf(data, root, side) }
+            if (sample == null) {
+                Log.i(TAG, "cut tick phase=$phase tracking=false active=$activeSide")
+                return
             }
-        }
+            val pinching = sample.gap < RELEASE_GAP_METERS
+            val flatHit = drawPlanePoint(sample)
+            logTick(now, tracking = true, pinch = pinching, gap = sample.gap, hit = flatHit != null)
 
-        // ---- 松手：完成拖动，生成切割线 ----
-        if (falling) {
-            val hit = if (now - aimAt <= RELEASE_GRACE_MS) aimHit else null
-            aimHit = null
-            if (dragging) {
-                dragging = false
+            if (pinching) {
+                releaseFrames = 0
                 val a = p0
-                if (a != null && hit != null && distance(a, hit) >= MIN_SPAN_METERS) {
-                    buildPlane(a, hit)
-                } else {
-                    p0 = null
-                    phaseSince = now
-                    setPhase(CutPhase.IDLE)
-                    host.onCutMark(null)
-                    host.onCutMark2(null)
-                    host.onCutPlane(null)
-                    host.onCutStatus("拖动距离太短，重新按住拖动")
+                if (a != null) {
+                    // 始终取视线垂直平面上的交点：P0/P1 同深度，线看起来是平的
+                    // 打空时保持上一个 P1，绝不改变深度
+                    val p = flatHit ?: p1 ?: a
+                    p1 = p
+                    host.onCutMark2(p)
+                    if (distance(a, p) >= MIN_SPAN_METERS) {
+                        makePlane(a, p)?.let { host.onCutPlane(it) }
+                    }
+                    val moved = lastLoggedP1 == null || distance(lastLoggedP1!!, p) >= 0.01f
+                    if (moved && now - lastP1Log >= 80L) {
+                        lastP1Log = now
+                        lastLoggedP1 = p
+                        Log.i(TAG, "cut P1=(${fmt(p)}) len=${"%.3f".format(distance(a, p))}")
+                    }
+                }
+            } else {
+                releaseFrames++
+                if (releaseFrames >= RELEASE_FRAMES) {
+                    dragging = false
+                    activeSide = null
+                    val a = p0
+                    val b = p1
+                    val span = if (a != null && b != null) distance(a, b) else 0f
+                    if (a != null && b != null && span >= MIN_SPAN_METERS) {
+                        Log.i(TAG, "cut released len=${"%.3f".format(span)} P0=(${fmt(a)}) P1=(${fmt(b)})")
+                        buildPlane(a, b)
+                    } else {
+                        Log.i(TAG, "cut cancel short len=${"%.3f".format(span)} P0=$a P1=$b")
+                        p0 = null
+                        p1 = null
+                        phase = CutPhase.IDLE
+                        host.onCutMark(null)
+                        host.onCutMark2(null)
+                        host.onCutPlane(null)
+                        host.onCutStatus("拖动距离太短，重新按住拖动")
+                    }
                 }
             }
+            return
         }
+
+        // ---- 未起笔：找一只真正捏紧的手起笔，锁定它 ----
+        val right = sampleOf(data, root, "R")
+        val left = sampleOf(data, root, "L")
+        val candidates = listOfNotNull(
+            right?.takeIf { it.gap < PINCH_START_METERS }?.let { "R" to it },
+            left?.takeIf { it.gap < PINCH_START_METERS }?.let { "L" to it },
+        )
+        val chosen = candidates.minByOrNull { it.second.gap }
+        val anyTracked = right != null || left != null
+        val anyPinch = chosen != null
+        logTick(
+            now,
+            tracking = anyTracked,
+            pinch = anyPinch,
+            gap = listOfNotNull(right, left).minOfOrNull { it.gap } ?: -1f,
+            hit = chosen != null,
+        )
+        if (chosen == null) return
+
+        val (side, hand) = chosen
+        val reject = gate(hand)
+        if (reject != null) {
+            Log.i(TAG, "cut P0 blocked reason=$reject pinch=(${fmt(hand.pinch)}) panel=(${fmt(host.panelCenterStage)})")
+            host.onCutStatus(reject)
+            return
+        }
+        // 起笔这一帧冻结画线平面（之后视线/头部微动也不再改变平面，P0/P1 深度保持一致）
+        val n = host.gazeStage.normalize()
+        val c = host.modelBoundsCenter
+        val h = host.modelBoundsHalfExtent
+        val extent = abs(n.x) * h.x + abs(n.y) * h.y + abs(n.z) * h.z
+        drawNormal = n
+        drawPlaneOrigin = c - n * extent
+        val flatHit = drawPlanePoint(hand)
+        val nearModel = intersect(hand.origin, hand.dir) != null ||
+            distancePointToBox(hand.pinch) < NEAR_BOX_METERS
+        val nearHit = if (nearModel) flatHit ?: nearestOnBox(hand.pinch) else null
+        if (nearHit == null) {
+            host.onCutStatus("把手挪到模型附近再捏")
+            return
+        }
+        // 画线平面直接锚定在 P0 上：之后 P1 只沿屏幕 x/y 动，前后深度（沿视线轴）永远和 P0 一致
+        drawPlaneOrigin = nearHit
+        drawZ = nearHit.z
+        p0 = nearHit
+        p1 = nearHit
+        dragging = true
+        activeSide = side
+        releaseFrames = 0
+        lastLoggedP1 = nearHit
+        phase = CutPhase.DRAWING
+        host.onCutPlane(null)
+        host.onCutMark(nearHit)
+        host.onCutMark2(nearHit)
+        host.onCutStatus("按住拖动到终点，松手生成切割线")
+        Log.i(TAG, "cut P0=(${fmt(nearHit)}) side=$side gap=${"%.3f".format(hand.gap)}")
     }
 
     // ------------------------------------------------------------------ 内部
+
+    private fun logTick(now: Long, tracking: Boolean, pinch: Boolean, gap: Float, hit: Boolean) {
+        val trackingChanged = lastTracking != tracking
+        val pinchChanged = lastPressedLog != pinch
+        if (trackingChanged || pinchChanged || now - lastTickLog >= 200L) {
+            lastTickLog = now
+            lastTracking = tracking
+            lastPressedLog = pinch
+            Log.i(
+                TAG,
+                "cut tick phase=$phase pinch=$pinch gap=${"%.3f".format(gap)} hit=$hit tracking=$tracking",
+            )
+        }
+    }
+
+    private fun fmt(v: Vector3): String =
+        "%.3f,%.3f,%.3f".format(v.x, v.y, v.z)
 
     private fun makePlane(a: Vector3, b: Vector3): CutPlane? {
         val dir = (b - a).normalize()
@@ -294,9 +296,10 @@ internal class CutGestureController(
     private fun buildPlane(a: Vector3, b: Vector3) {
         val p = makePlane(a, b)
         if (p == null) {
+            Log.i(TAG, "cut cancel short len=0 reason=degenerate")
             p0 = null
-            phaseSince = System.currentTimeMillis()
-            setPhase(CutPhase.IDLE)
+            p1 = null
+            phase = CutPhase.IDLE
             host.onCutMark(null)
             host.onCutMark2(null)
             host.onCutPlane(null)
@@ -304,40 +307,22 @@ internal class CutGestureController(
             return
         }
         plane = p
-        phaseSince = System.currentTimeMillis()
-        setPhase(CutPhase.PREVIEW)
+        phase = CutPhase.PREVIEW
         host.onCutPlane(p)
         host.onCutStatus("直线已生成 · 选择保留哪一侧")
-        Log.i(
-            TAG,
-            "cut plane P0=$a P1=$b dir=${p.dir} normal=${p.normal}",
-        )
+        Log.i(TAG, "cut plane P0=(${fmt(a)}) P1=(${fmt(b)}) dir=(${fmt(p.dir)}) normal=(${fmt(p.normal)})")
     }
 
-    /**
-     * 手部射线与模型 AABB 求交（slab 法），返回射线进入盒子的那个点。
-     * 这是最初验证过落点正确的那版实现，不要再加近面选择/投影/夹紧。
-     */
     private fun intersect(origin: Vector3, dir: Vector3): Vector3? {
         val c = host.modelBoundsCenter
         val h = host.modelBoundsHalfExtent
         if (h.x <= 1e-4f || h.y <= 1e-4f || h.z <= 1e-4f) return null
-
-        // 手已经伸进盒子里了（用户伸手去够模型）：把手的位置夹到盒子表面，
-        // 不要直接判失败——否则"对着盒子捏"会一直提示没打到。
         if (abs(origin.x - c.x) <= h.x &&
             abs(origin.y - c.y) <= h.y &&
             abs(origin.z - c.z) <= h.z
-        ) {
-            return Vector3(
-                (origin.x - c.x).coerceIn(-h.x, h.x) + c.x,
-                (origin.y - c.y).coerceIn(-h.y, h.y) + c.y,
-                (origin.z - c.z).coerceIn(-h.z, h.z) + c.z,
-            )
-        }
+        ) return clampToBox(origin)
 
         var tMin = 0.02f
-        // 射线不设短上限：模型摆得再远，只要手的方向对着包围盒就能打到进入点
         var tMax = Float.MAX_VALUE
         for (axis in 0..2) {
             val o = when (axis) { 0 -> origin.x; 1 -> origin.y; else -> origin.z }
@@ -349,11 +334,7 @@ internal class CutGestureController(
             } else {
                 var t1 = (cc - hh - o) / d
                 var t2 = (cc + hh - o) / d
-                if (t1 > t2) {
-                    val tmp = t1
-                    t1 = t2
-                    t2 = tmp
-                }
+                if (t1 > t2) { val tmp = t1; t1 = t2; t2 = tmp }
                 if (t1 > tMin) tMin = t1
                 if (t2 < tMax) tMax = t2
                 if (tMin > tMax) return null
@@ -362,8 +343,56 @@ internal class CutGestureController(
         return origin + dir * tMin
     }
 
-    /** 空间闸门：捏合的位置要离面板够远、别贴着眼睛。 */
-    private fun gate(s: Sample): String? {
+    /**
+     * 把手的射线打到「过模型最近面、垂直视线」的平面上。
+     * 所有落点都在同一张面向用户的平面里（深度一致），画出来的线、光球就是平的，不会前后立体错位；
+     * 射线打空/手拖出模型边缘时也能继续跟手。
+     */
+    private fun drawPlanePoint(hand: HandSample): Vector3? {
+        // P0 锁定后：P1 直接固定在世界 z = P0.z 的平面上，只随射线改 x/y，前后轴永远一致
+        val z = drawZ
+        if (z != null) {
+            if (abs(hand.dir.z) < 0.02f) return null
+            val t = (z - hand.origin.z) / hand.dir.z
+            if (!t.isFinite() || t <= 0.02f) return null
+            return hand.origin + hand.dir * t
+        }
+        // 起笔 P0 时还没有 z：先投到起笔瞬间冻结的视线垂直平面（过模型最近面）
+        val n = drawNormal ?: return null
+        val planePoint = drawPlaneOrigin ?: return null
+        val denom = Vector3.dot(hand.dir, n)
+        if (abs(denom) < 1e-4f) return null
+        val t = Vector3.dot(planePoint - hand.origin, n) / denom
+        if (!t.isFinite() || t <= 0.02f) return null
+        return hand.origin + hand.dir * t
+    }
+
+    private fun clampToBox(p: Vector3): Vector3 {
+        val c = host.modelBoundsCenter
+        val h = host.modelBoundsHalfExtent
+        return Vector3(
+            p.x.coerceIn(c.x - h.x, c.x + h.x),
+            p.y.coerceIn(c.y - h.y, c.y + h.y),
+            p.z.coerceIn(c.z - h.z, c.z + h.z),
+        )
+    }
+
+    private fun nearestOnBox(p: Vector3): Vector3? {
+        val h = host.modelBoundsHalfExtent
+        if (h.x <= 1e-4f || h.y <= 1e-4f || h.z <= 1e-4f) return null
+        return clampToBox(p)
+    }
+
+    private fun distancePointToBox(p: Vector3): Float {
+        val c = host.modelBoundsCenter
+        val h = host.modelBoundsHalfExtent
+        val dx = maxOf(abs(p.x - c.x) - h.x, 0f)
+        val dy = maxOf(abs(p.y - c.y) - h.y, 0f)
+        val dz = maxOf(abs(p.z - c.z) - h.z, 0f)
+        return kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+    }
+
+    private fun gate(s: HandSample): String? {
         if (distance(s.pinch, host.panelCenterStage) < PANEL_EXCLUDE_METERS) {
             return "别在面板上捏，手往模型那边挪一点"
         }
@@ -371,27 +400,31 @@ internal class CutGestureController(
         return null
     }
 
-    private class Sample(val origin: Vector3, val dir: Vector3, val pinch: Vector3)
+    private class HandSample(
+        val origin: Vector3,
+        val dir: Vector3,
+        val pinch: Vector3,
+        val gap: Float,
+    )
 
-    /** 取捏合那只手的射线：优先 SDK 的 HandAim，退化到"食指根 → 食指尖"。 */
-    private fun sampleHand(data: HandTrackingData, root: Entity, threshold: Float): Sample? {
-        var found: Sample? = null
-        listOf(data.right to data.rightAim, data.left to data.leftAim).forEach { (hand, aim) ->
-            if (found != null || hand == null || !hand.isTracked()) return@forEach
-            val thumb = hand.get(HandJoint.Index.THUMB_TIP).position
-            val index = hand.get(HandJoint.Index.INDEX_TIP).position
-            if (distance(thumb, index) >= threshold) return@forEach
-            val pinchRaw = Vector3(
-                (thumb.x + index.x) * 0.5f,
-                (thumb.y + index.y) * 0.5f,
-                (thumb.z + index.z) * 0.5f,
-            )
-            val ray = rayOf(hand, aim, root) ?: return@forEach
-            val pinch = runCatching { root.convertPositionFrom(pinchRaw, null) }.getOrNull()
-                ?: return@forEach
-            found = Sample(ray.first, ray.second, pinch)
-        }
-        return found
+    /** 按左右手取一只被追踪的手及其射线；该手没被追踪到或取不到射线时返回 null。 */
+    private fun sampleOf(data: HandTrackingData?, root: Entity, side: String): HandSample? {
+        if (data == null) return null
+        val hand = if (side == "R") data.right else data.left
+        val aim = if (side == "R") data.rightAim else data.leftAim
+        if (hand == null || !hand.isTracked()) return null
+        val thumb = hand.get(HandJoint.Index.THUMB_TIP).position
+        val index = hand.get(HandJoint.Index.INDEX_TIP).position
+        val gap = distance(thumb, index)
+        val ray = rayOf(hand, aim, root) ?: return null
+        val pinchRaw = Vector3(
+            (thumb.x + index.x) * 0.5f,
+            (thumb.y + index.y) * 0.5f,
+            (thumb.z + index.z) * 0.5f,
+        )
+        val pinch = runCatching { root.convertPositionFrom(pinchRaw, null) }.getOrNull()
+            ?: return null
+        return HandSample(ray.first, ray.second, pinch, gap)
     }
 
     private fun rayOf(hand: HandPose, aim: HandAim?, root: Entity): Pair<Vector3, Vector3>? {
@@ -425,20 +458,18 @@ internal class CutGestureController(
         return true
     }
 
-    private fun setPhase(next: CutPhase) {
-        phase = next
-        host.onCutPhase(next)
-    }
-
     private companion object {
-        /** 捏合按下：拇指食指必须真的碰到（1.2cm）。 */
-        const val PINCH_ON_METERS = 0.012f
+        /** 起笔捏合：必须真的捏紧（1.5cm），防止手自然放松时误触发。 */
+        const val PINCH_START_METERS = 0.015f
 
-        /** 捏合松开：拉开到 2.4cm 才算松（回差，避免在阈值上抖）。 */
-        const val PINCH_OFF_METERS = 0.018f
+        /** 拖动已开始后，拉开到 3.5cm 才算松手。 */
+        const val RELEASE_GAP_METERS = 0.035f
 
-        /** 蓄力：连续松开这么多帧（60fps ≈ 100ms）才允许落点。 */
-        const val ARM_FRAMES = 3
+        /** 松开连续这么多帧确认松手（≈80ms）。 */
+        const val RELEASE_FRAMES = 5
+
+        /** 起笔时手到模型包围盒的最大距离（米）。 */
+        const val NEAR_BOX_METERS = 0.5f
 
         /** 两点最小间距，低于它不生成切面。 */
         const val MIN_SPAN_METERS = 0.10f
@@ -446,15 +477,7 @@ internal class CutGestureController(
         /** cross 长度小于这个值说明两点连线和视线几乎平行，切面方向不可信。 */
         const val DEGENERATE = 0.15f
 
-        /** 面板附近的排除半径（米）。 */
-        const val PANEL_EXCLUDE_METERS = 0.45f
-
-        /** 射线短暂打空时，候选点保留多久（毫秒）。 */
-        const val MISS_GRACE_MS = 300L
-
-        /** 松手后多久内仍认可最后一个有效候选点（毫秒）。 */
-        const val RELEASE_GRACE_MS = 1500L
-
-        const val TIMEOUT_MS = 30_000L
+        /** 面板附近的排除半径（米）：面板已移到眼前 0.72m，过大会把模型前的手也挡掉。 */
+        const val PANEL_EXCLUDE_METERS = 0.20f
     }
 }

@@ -22,6 +22,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import com.jiarui.photosplat.data.AppAnchor
+import com.jiarui.photosplat.data.CutPublish
 import com.jiarui.photosplat.data.CutSession
 import com.jiarui.photosplat.data.EyeGazeProvider
 import com.jiarui.photosplat.data.ModelSelection
@@ -33,10 +34,10 @@ import com.jiarui.photosplat.data.SplatBounds
 import com.jiarui.photosplat.data.SplatFilter
 import com.jiarui.photosplat.data.SplatModel
 import com.jiarui.photosplat.platform.exitToSharedSpace
+import com.jiarui.photosplat.platform.isEmulatorDevice
 import com.jiarui.photosplat.stage.CutConfirmPanel
 import com.jiarui.photosplat.stage.CutGestureController
 import com.jiarui.photosplat.stage.CutHost
-import com.jiarui.photosplat.stage.CutPhase
 import com.jiarui.photosplat.stage.CutPlane
 import com.jiarui.photosplat.stage.CutPlaneOverlay
 import com.jiarui.photosplat.stage.HeadPose
@@ -187,7 +188,6 @@ private fun ModelStage(model: SplatModel) {
     var cutMode by remember(model.id) { mutableStateOf(false) }
     // 退出切割后主面板的点击冷却，避免"退出切割"的松手打到主面板的"退出"
     var panelReady by remember(model.id) { mutableStateOf(true) }
-    var cutPhase by remember(model.id) { mutableStateOf(CutPhase.IDLE) }
     var cutStatus by remember(model.id) { mutableStateOf("") }
     var cutPlane by remember(model.id) { mutableStateOf<CutPlane?>(null) }
     var cutBusy by remember(model.id) { mutableStateOf(false) }
@@ -206,6 +206,20 @@ private fun ModelStage(model: SplatModel) {
     var stageContent by remember(model.id) { mutableStateOf<SpatialViewContent?>(null) }
     val cutOverlay = remember(model.id) { CutPlaneOverlay() }
     val eyeGaze = remember { EyeGazeProvider() }
+
+    /** 切割面板距离：始终放在模型最近面之前，模型缩放/拖近时也不会被挡住。 */
+    fun cutPanelDistanceNow(): Float {
+        if (cutBoundsHalfExtent == Vector3.ZERO) return StageLayout.CUT_PANEL_DISTANCE
+        val baseQ = EulerAngles(0f, yaw, 0f).toQuat()
+        val fwd = baseQ.rotateVector(Vector3(0f, 0f, -1f))
+        val d = cutBoundsCenter - eye
+        val along = fwd.x * d.x + fwd.y * d.y + fwd.z * d.z
+        val spread = abs(fwd.x) * cutBoundsHalfExtent.x +
+            abs(fwd.y) * cutBoundsHalfExtent.y +
+            abs(fwd.z) * cutBoundsHalfExtent.z
+        val nearest = along - spread
+        return (nearest - 0.12f).coerceIn(0.22f, StageLayout.CUT_PANEL_DISTANCE)
+    }
 
     fun applyTransform() {
         val node = entity ?: return
@@ -266,7 +280,7 @@ private fun ModelStage(model: SplatModel) {
         // 切割模式只留切割面板，避免两个面板叠在同一处
         panelEntity?.enabled = !cutMode
 
-        StageLayout.applyPanelTransform(eye, yaw, 0f, 0f) { position, rotation ->
+        StageLayout.applyCutPanelTransform(eye, yaw, cutPanelDistanceNow()) { position, rotation ->
             cutPanelEntity?.components[TransformComponent::class.java]?.apply {
                 setQuaternion(rotation)
                 setPosition(position)
@@ -379,16 +393,13 @@ private fun ModelStage(model: SplatModel) {
                 get() {
                     val fwd = EulerAngles(0f, yaw, 0f).toQuat()
                         .rotateVector(Vector3(0f, 0f, -1f))
+                    val dist = cutPanelDistanceNow()
                     return Vector3(
-                        eye.x + fwd.x * StageLayout.PANEL_DISTANCE,
-                        eye.y - StageLayout.PANEL_EYE_DOWN,
-                        eye.z + fwd.z * StageLayout.PANEL_DISTANCE,
+                        eye.x + fwd.x * dist,
+                        eye.y - StageLayout.CUT_PANEL_EYE_DOWN,
+                        eye.z + fwd.z * dist,
                     )
                 }
-
-            override fun onCutPhase(phase: CutPhase) {
-                cutPhase = phase
-            }
 
             override fun onCutMark2(point: Vector3?) {
                 val content = stageContent ?: return
@@ -424,6 +435,11 @@ private fun ModelStage(model: SplatModel) {
             status = "示例模型不支持裁切"
             return
         }
+        // 进入切割前先复原模型的位置/缩放，避免模型被拖近或放大后挡住切割面板
+        zoom = 1f
+        userOffset = Vector3.ZERO
+        userRotation = Quat.identity()
+        applyTransform()
         // 包围盒直接从 placement 推：placement 用的是 2%~98% 分位数包围盒，
         // 已经剔掉几十米外的离群点。绝不能再调 getVisualBounds（会被离群点拉爆）。
         val s = abs(placement.scale * zoom)
@@ -448,11 +464,6 @@ private fun ModelStage(model: SplatModel) {
         cutMode = true
         cutBusy = false
         cutLabels = "保留上方" to "保留下方"
-        // 把射线实际使用的包围盒画出来，方便确认它有没有包住模型
-        // 用画切割线的同一套配方把包围盒骨架画出来（8 角点 + 12 条粗棱）
-        stageContent?.let {
-            cutOverlay.showBounds(it, cutBoundsCenter, cutBoundsHalfExtent)
-        } ?: Log.w(TAG, "bounds wire skipped: stageContent == null")
         cutController.begin()
         applyTransform()
         Log.i(TAG, "cut mode bounds center=$cutBoundsCenter half=$cutBoundsHalfExtent")
@@ -543,6 +554,43 @@ private fun ModelStage(model: SplatModel) {
         Log.i(TAG, "cut model reloaded: $path showingCut=$showingCut")
     }
 
+    /** 切割完成后把结果图带回「生成」窗口当原图，继续 AI 改图。 */
+    fun sendCutToEdit() {
+        val jobId = cutJobId() ?: return
+        val previewFile = CutSession.previewFile
+            ?.takeIf { CutSession.jobId == jobId && File(it).isFile }
+            ?: File(context.filesDir, "cuts/$jobId.png").takeIf { it.isFile }?.absolutePath
+        if (previewFile == null) {
+            Toast.makeText(context, "切割结果图还没生成好", Toast.LENGTH_SHORT).show()
+            return
+        }
+        CutPublish.publish(previewFile)
+        ModelSelection.stageOpen = false
+        val exitSession = ModelSelection.sessionId
+        scope.launch {
+            restoreOtherWindows(navigator)
+            // 确保生成窗口可见（从画廊进模型时它本来没开）
+            runCatching {
+                navigator.openWindowContainer(SplatCatalog.UPLOAD_CONTAINER_ID, "upload", null)
+            }
+            if (SpaceMode.browserOpen) {
+                runCatching { navigator.closeStage() }
+                delay(400)
+                if (ModelSelection.sessionId == exitSession && !ModelSelection.stageOpen) {
+                    runCatching {
+                        navigator.openStage(
+                            SplatCatalog.AMBIENT_STAGE_ID,
+                            com.pico.spatial.ui.platform.containers.StageStyle.Mixed,
+                        )
+                    }
+                    SpaceMode.enter()
+                }
+            } else {
+                navigator.exitToSharedSpace(context)
+            }
+        }
+    }
+
     /** 撤销服务端所有裁切，并把本地原始模型重新加载回来。 */
     fun undoCut() {
         if (cutBusy) return
@@ -573,29 +621,37 @@ private fun ModelStage(model: SplatModel) {
         if (cutBusy) return
         val jobId = cutJobId() ?: return
         val plane = cutController.plane
-        if (plane == null) {
-            Toast.makeText(context, "请先在模型上画一条切割线", Toast.LENGTH_SHORT).show()
-            cutStatus = "请先在模型上画一条切割线"
-            return
-        }
-        val span = (plane.end - plane.start).length()
-        if (!span.isFinite() || span < 0.05f) {
-            Toast.makeText(context, "两点太近，请重新画线", Toast.LENGTH_SHORT).show()
-            cutStatus = "两点太近，请重新画线"
-            Log.w(TAG, "cut rejected: span=$span p0=${plane.start} p1=${plane.end}")
-            return
-        }
-        val local = cutController.toModelSpace()
-        if (local == null) {
-            cutStatus = "切面换算失败，重新画一次"
-            return
-        }
-        val (pm, nm) = local
-        if (!pm.isFinite() || !nm.isFinite() || nm.length() < 1e-4f) {
-            Toast.makeText(context, "切面数据异常，请重新画线", Toast.LENGTH_SHORT).show()
-            cutStatus = "切面数据异常，请重新画线"
-            Log.w(TAG, "cut rejected: point=$pm normal=$nm len=${nm.length()}")
-            return
+        val (pm, nm) = if (plane == null && isEmulatorDevice()) {
+            // 模拟器不支持手势画线：直接以模型中心自动生成水平切线，两个保留按钮即可测试
+            val ySign = if (model.fromStorage || model.yDown) -1f else 1f
+            Log.i(TAG, "emulator auto cut plane center=${placement.center} normalY=$ySign")
+            placement.center to Vector3(0f, ySign, 0f)
+        } else {
+            if (plane == null) {
+                Toast.makeText(context, "请先在模型上画一条切割线", Toast.LENGTH_SHORT).show()
+                cutStatus = "请先在模型上画一条切割线"
+                return
+            }
+            val span = (plane.end - plane.start).length()
+            if (!span.isFinite() || span < 0.05f) {
+                Toast.makeText(context, "两点太近，请重新画线", Toast.LENGTH_SHORT).show()
+                cutStatus = "两点太近，请重新画线"
+                Log.w(TAG, "cut rejected: span=$span p0=${plane.start} p1=${plane.end}")
+                return
+            }
+            val local = cutController.toModelSpace()
+            if (local == null) {
+                cutStatus = "切面换算失败，重新画一次"
+                return
+            }
+            val (p, n) = local
+            if (!p.isFinite() || !n.isFinite() || n.length() < 1e-4f) {
+                Toast.makeText(context, "切面数据异常，请重新画线", Toast.LENGTH_SHORT).show()
+                cutStatus = "切面数据异常，请重新画线"
+                Log.w(TAG, "cut rejected: point=$p normal=$n len=${n.length()}")
+                return
+            }
+            p to n
         }
         cutBusy = true
         cutStatus = "切割中…"
@@ -751,6 +807,9 @@ private fun ModelStage(model: SplatModel) {
                     handHint = handHint,
                     status = status,
                     canCut = model.fromStorage,
+                    canSendToEdit = model.fromStorage && showingCut &&
+                        CutSession.jobId == cutJobId() && CutSession.previewFile != null,
+                    onSendToEdit = { sendCutToEdit() },
                     onZoomIn = {
                         zoom = (zoom * 1.25f).coerceAtMost(2.5f)
                         applyTransform()
@@ -857,6 +916,11 @@ private fun ModelStage(model: SplatModel) {
                     onKeep = { applyCut(true) },
                     onOther = { applyCut(false) },
                     onUndoCut = { undoCut() },
+                    onRedraw = {
+                        cutController.redraw()
+                        cutOverlay.hideLine()
+                        cutPlane = null
+                    },
                     onCancel = {
                         // 取消 = 清空本次 P0/P1 并退出切割模式；下次点「切割」重新开始。
                         cutController.reset()

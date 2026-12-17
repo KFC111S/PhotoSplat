@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jiarui.photosplat.data.BubbleController
+import com.jiarui.photosplat.data.CutPublish
 import com.jiarui.photosplat.data.CutRequest
 import com.jiarui.photosplat.data.CutSession
 import com.jiarui.photosplat.data.ImageToImageRepository
@@ -246,6 +247,27 @@ fun UploadPage() {
                 cutBusy = false
             }
         }
+    }
+
+    // Stage 里切完点「去 AI 改图」：切割结果替换原图，清掉右侧切割结果/AI 改图卡片
+    LaunchedEffect(CutPublish.pendingFile) {
+        val path = CutPublish.consume() ?: return@LaunchedEffect
+        val bmp = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
+        }
+        if (bmp == null) {
+            status = "切割结果图读取失败"
+            return@LaunchedEffect
+        }
+        UploadSession.set(bmp, File(path).name)
+        CutSession.clear()
+        editedBitmap = null
+        cutMode = false
+        cutBusy = false
+        cutBitmap = null
+        cutStatus = ""
+        cutTitle = ""
+        status = "已将切割结果设为原图，输入描述继续 AI 创作"
     }
 
     // Stage 里点「切割」后跳到这里，直接打开画布

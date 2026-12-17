@@ -47,6 +47,8 @@ import com.jiarui.photosplat.data.BubbleController
 import com.jiarui.photosplat.data.ModelSelection
 import com.jiarui.photosplat.data.SpaceMode
 import com.jiarui.photosplat.platform.exitToSharedSpace
+import com.jiarui.photosplat.platform.KeyShortcut
+import com.jiarui.photosplat.platform.isEmulatorDevice
 import com.jiarui.photosplat.platform.captureWindow
 import com.jiarui.photosplat.platform.saveCapture
 import com.pico.spatial.core.ecs.Entity
@@ -230,6 +232,15 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
         }
     }
 
+    // 键盘 Y / 页面「截图」按钮：与 OK 手势走同一条截图流程
+    DisposableEffect(Unit) {
+        val callback = { takePhoto() }
+        KeyShortcut.onScreenshot = callback
+        onDispose {
+            if (KeyShortcut.onScreenshot === callback) KeyShortcut.onScreenshot = null
+        }
+    }
+
     LaunchedEffect(Unit) {
         // 最初版本是创建即加载，这时才是 PC 版页面
         delay(300)
@@ -321,6 +332,10 @@ fun BrowserPage(bundle: android.os.Bundle? = null) {
                 Button(onClick = { Log.i(TAG, "click back"); webView?.goBack() }) { Text("←", fontSize = 20.sp) }
                 Button(onClick = { Log.i(TAG, "click forward"); webView?.goForward() }) { Text("→", fontSize = 20.sp) }
                 Button(onClick = { Log.i(TAG, "click reload"); webView?.reload() }) { Text("刷新", fontSize = 18.sp) }
+                // 仅模拟器显示调试按钮；头显上界面保持原样
+                if (isEmulatorDevice()) {
+                    Button(onClick = { Log.i(TAG, "click shot"); takePhoto() }) { Text("截图(Y)", fontSize = 18.sp) }
+                }
                 Button(onClick = {
                     Log.i(TAG, "click open -> $input")
                     url = input

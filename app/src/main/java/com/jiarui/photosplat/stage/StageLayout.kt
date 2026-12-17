@@ -26,6 +26,12 @@ internal object StageLayout {
     /** 控制面板相对眼睛的下沉量（米）；再低会压到 PICO 系统底栏。 */
     const val PANEL_EYE_DOWN = 0.38f
 
+    /** 切割面板距眼睛的水平距离（米）。必须明显近于模型最近面（约 1m），否则会被模型挡住。 */
+    const val CUT_PANEL_DISTANCE = 0.72f
+
+    /** 切割面板相对眼睛的下沉量（米）。 */
+    const val CUT_PANEL_EYE_DOWN = 0.30f
+
     /** 面板拖动范围：左右（米）。 */
     const val PANEL_DRAG_MIN_X = -0.9f
     const val PANEL_DRAG_MAX_X = 0.9f
@@ -43,6 +49,23 @@ internal object StageLayout {
             eye.y + CARD_EYE_UP,
             eye.z + forward.z * CARD_DISTANCE,
         )
+    }
+
+    /** 切割面板固定在眼前更近处，保证不被模型遮挡。 */
+    fun applyCutPanelTransform(
+        eye: Vector3,
+        yaw: Float,
+        distance: Float = CUT_PANEL_DISTANCE,
+        apply: (position: Vector3, rotation: Quat) -> Unit,
+    ) {
+        val baseQ = EulerAngles(0f, yaw, 0f).toQuat()
+        val forward = baseQ.rotateVector(Vector3(0f, 0f, -1f))
+        val position = Vector3(
+            eye.x + forward.x * distance,
+            eye.y - CUT_PANEL_EYE_DOWN,
+            eye.z + forward.z * distance,
+        )
+        apply(position, baseQ)
     }
 
     /**
