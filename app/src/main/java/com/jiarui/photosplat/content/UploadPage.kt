@@ -186,6 +186,9 @@ fun UploadPage() {
         ModelSelection.select(bundle)
         scope.launch {
             if (!ModelSelection.stageOpen) {
+                // 先关掉可能残留的 AmbientStage，避免与模型 Stage 并存导致闪退
+                runCatching { navigator.closeStage() }
+                delay(250)
                 val result = runCatching {
                     navigator.openStage(SplatCatalog.STAGE_ID, StageStyle.Mixed, bundle)
                 }.getOrNull()
@@ -380,6 +383,10 @@ fun UploadPage() {
             ModelSelection.select(bundle)
             // Stage 已打开时原地换模型，保持初始空间位置；没打开才新建。
             if (!ModelSelection.stageOpen) {
+                // 浏览器流程可能还留着 AmbientStage，先关掉再开模型 Stage，
+                // 避免两个 Stage 并存被 SDK 强制关闭（"find stage onCreated > 1"）
+                runCatching { navigator.closeStage() }
+                delay(250)
                 navigator.openStage(
                     SplatCatalog.STAGE_ID,
                     com.pico.spatial.ui.platform.containers.StageStyle.Mixed,

@@ -172,6 +172,13 @@ fun GalleryPage() {
                 Log.i(TAG, "probe existing stage: hideGallery=$stageReady")
             }
             if (!stageReady) {
+                // 浏览器开着时可能残留着 AmbientStage（即使 stageOpen 标记为 false）。
+                // 直接 openStage(ModelStage) 会被 SDK 放行成两个 Stage 并存，
+                // 随后 SDK 报 "find stage onCreated > 1" 把 ModelStage 关掉（看起来像闪退）。
+                // 所以先关掉当前任何 Stage，再打开新的模型 Stage。
+                runCatching { navigator.closeStage() }
+                    .onFailure { Log.w(TAG, "pre-close stage failed: ${it.message}") }
+                delay(250)
                 Log.i(TAG, "calling openStage id=${SplatCatalog.STAGE_ID}")
                 val first = runCatching {
                     navigator.openStage(SplatCatalog.STAGE_ID, StageStyle.Mixed, bundle)

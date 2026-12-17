@@ -98,6 +98,8 @@ internal class CutGestureController(
         private set
 
     private var p0: Vector3? = null
+    /** 正在按住拖动画线（P0 已落点，松手时生成切割线）。 */
+    private var dragging = false
     private var lastPressed = false
 
     /** 捏合锁存：按下用严格阈值，松开用宽松阈值。 */
@@ -118,6 +120,7 @@ internal class CutGestureController(
     fun begin() {
         active = true
         p0 = null
+        dragging = false
         plane = null
         // 进切割模式这一下是"点按钮"的捏合，手还捏着，必须先松开再蓄力
         lastPressed = true
@@ -130,7 +133,7 @@ internal class CutGestureController(
         host.onCutMark(null)
         host.onCutMark2(null)
         host.onCutPlane(null)
-        host.onCutStatus("按住捏合 → 看到光球 → 松手落点")
+        host.onCutStatus("按住模型上一点，拖到另一点后松手")
     }
 
     fun end() {
@@ -151,6 +154,7 @@ internal class CutGestureController(
      */
     fun reset() {
         p0 = null
+        dragging = false
         plane = null
         aimHit = null
         aimAt = 0L
@@ -201,114 +205,112 @@ internal class CutGestureController(
         }
         val falling = !pressed && lastPressed
         lastPressed = pressed
-        if (falling) Log.i(TAG, "cut release armed=$armed hit=$aimHit phase=$phase")
+        if (falling) Log.i(TAG, "cut release armed=$armed dragging=$dragging hit=$aimHit phase=$phase")
 
         val now = System.currentTimeMillis()
-        if (phase == CutPhase.IDLE && now - phaseSince > TIMEOUT_MS) {
+        if (phase == CutPhase.IDLE && !dragging && now - phaseSince > TIMEOUT_MS) {
             phaseSince = now
-            host.onCutStatus("按住捏合 → 看到光球 → 松手落点")
+            host.onCutStatus("按住模型上一点，拖到另一点后松手")
         }
 
-        // ---- 按住期间：实时更新候选点 ----
+        // ---- 按住期间：落起点并随拖动实时更新终点/切割线 ----
         if (pressed && armed) {
             val s = sample
             if (s != null) {
                 val reject = gate(s)
                 if (reject != null) {
-                    aimHit = null
                     host.onCutStatus(reject)
-                    if (phase == CutPhase.IDLE) host.onCutMark(null) else host.onCutMark2(null)
+                    if (!dragging) {
+                        aimHit = null
+                        host.onCutMark(null)
+                    }
                 } else {
                     val hit = intersect(s.origin, s.dir)
                     if (hit != null) {
                         aimHit = hit
                         aimAt = now
-                        when (phase) {
-                            CutPhase.IDLE -> host.onCutMark(hit)
-                            CutPhase.WAITING_P1 -> host.onCutMark2(hit)
-                            else -> Unit
+                        if (!dragging) {
+                            // 按下即落起点 P0，之后按住不放继续拖
+                            p0 = hit
+                            dragging = true
+                            phaseSince = now
+                            setPhase(CutPhase.WAITING_P1)
+                            host.onCutMark(hit)
+                            host.onCutMark2(null)
+                            host.onCutPlane(null)
+                            host.onCutStatus("按住拖动到终点，松手生成切割线")
+                            Log.i(TAG, "cut drag start P0=$hit")
+                        } else {
+                            val a = p0
+                            if (a != null) {
+                                host.onCutMark2(hit)
+                                if (distance(a, hit) >= MIN_SPAN_METERS) {
+                                    makePlane(a, hit)?.let { host.onCutPlane(it) }
+                                }
+                            }
                         }
                     }
-                    // 打空时**不清** aimHit：松手那一刻手型会变、射线可能瞬间打空，
-                    // 保留最后一次有效点才能稳定落点。光球留在原位，用户看得出来。
+                    // 打空时不清 aimHit/起点：松手瞬间手型变化可能让射线抖空，保留最后有效点
                 }
             }
         }
 
-        // ---- 松手：落点 ----
-        if (falling && armed) {
-            // 松手瞬间手型变化会让射线打空，用 0.8s 内的最后一个有效候选点
+        // ---- 松手：完成拖动，生成切割线 ----
+        if (falling) {
             val hit = if (now - aimAt <= RELEASE_GRACE_MS) aimHit else null
             aimHit = null
-            // 落点后保持 armed=true：falling 本身就是明确的松手边沿，aimHit 已清空，
-            // 下一次「捏→松」应立即能落第二个点。之前这里设 false，要再等连续松开
-            // ARM_FRAMES 帧才重新蓄力；同一只手快速操作时松开帧不够，第二个点放不了，
-            // 只有换手（动作慢、松开帧够）才行——这正是「必须左右手交替」的根因。
-            when (phase) {
-                CutPhase.IDLE -> {
-                    if (hit == null) {
-                        host.onCutMark(null)
-                        host.onCutStatus("没打到碰撞盒，重新按住瞄准")
-                    } else {
-                        p0 = hit
-                        phaseSince = now
-                        setPhase(CutPhase.WAITING_P1)
-                        host.onCutMark(hit)
-                        host.onCutStatus("起点已记录 · 再按住一次定终点")
-                        Log.i(TAG, "cut P0=$hit")
-                    }
+            if (dragging) {
+                dragging = false
+                val a = p0
+                if (a != null && hit != null && distance(a, hit) >= MIN_SPAN_METERS) {
+                    buildPlane(a, hit)
+                } else {
+                    p0 = null
+                    phaseSince = now
+                    setPhase(CutPhase.IDLE)
+                    host.onCutMark(null)
+                    host.onCutMark2(null)
+                    host.onCutPlane(null)
+                    host.onCutStatus("拖动距离太短，重新按住拖动")
                 }
-
-                CutPhase.WAITING_P1 -> {
-                    val a = p0
-                    if (hit == null || a == null) {
-                        host.onCutMark2(null)
-                        host.onCutStatus("没打到碰撞盒，重新按住瞄准")
-                    } else if (distance(a, hit) < MIN_SPAN_METERS) {
-                        host.onCutMark2(null)
-                        host.onCutStatus("两点太近，再按住一次")
-                    } else {
-                        buildPlane(a, hit)
-                    }
-                }
-
-                CutPhase.PREVIEW -> Unit
             }
         }
     }
 
     // ------------------------------------------------------------------ 内部
 
-    private fun buildPlane(a: Vector3, b: Vector3) {
+    private fun makePlane(a: Vector3, b: Vector3): CutPlane? {
         val dir = (b - a).normalize()
         val gaze = host.gazeStage
         val raw = Vector3.cross(dir, gaze)
         var n = raw
-        var fallback = "none"
         if (dir.length() < 0.2f || n.length() < DEGENERATE) {
             n = gaze
-            fallback = "gaze"
         }
-        if (n.length() < 1e-5f) {
+        if (n.length() < 1e-5f) return null
+        return CutPlane(point = a, normal = n.normalize(), dir = dir, start = a, end = b)
+    }
+
+    private fun buildPlane(a: Vector3, b: Vector3) {
+        val p = makePlane(a, b)
+        if (p == null) {
             p0 = null
             phaseSince = System.currentTimeMillis()
             setPhase(CutPhase.IDLE)
             host.onCutMark(null)
             host.onCutMark2(null)
-            host.onCutStatus("这一刀方向不确定，换个位置再定两点")
+            host.onCutPlane(null)
+            host.onCutStatus("这一刀方向不确定，换个位置再拖一次")
             return
         }
-        val normal = n.normalize()
-        val point = a
-        plane = CutPlane(point = point, normal = normal, dir = dir, start = a, end = b)
+        plane = p
         phaseSince = System.currentTimeMillis()
         setPhase(CutPhase.PREVIEW)
-        host.onCutPlane(plane)
+        host.onCutPlane(p)
         host.onCutStatus("直线已生成 · 选择保留哪一侧")
         Log.i(
             TAG,
-            "cut plane P0=$a P1=$b dir=$dir gaze=$gaze " +
-                "crossLen=${raw.length()} fallback=$fallback normal=$normal",
+            "cut plane P0=$a P1=$b dir=${p.dir} normal=${p.normal}",
         )
     }
 
@@ -335,7 +337,8 @@ internal class CutGestureController(
         }
 
         var tMin = 0.02f
-        var tMax = 6f
+        // 射线不设短上限：模型摆得再远，只要手的方向对着包围盒就能打到进入点
+        var tMax = Float.MAX_VALUE
         for (axis in 0..2) {
             val o = when (axis) { 0 -> origin.x; 1 -> origin.y; else -> origin.z }
             val d = when (axis) { 0 -> dir.x; 1 -> dir.y; else -> dir.z }

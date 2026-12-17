@@ -71,8 +71,12 @@ internal fun offsetFor(center: Vector3, size: Vector3, scale: Float): Float {
     if (size.z <= 0f) return TARGET_DISTANCE
     val scene = isScene(size)
     val nearLocal = maxOf(SIZE_EPSILON, center.z - size.z * 0.5f)
+    // 场景和小物件一样按"近面放到目标距离"来算偏移。
+    // 以前场景用 maxOf(0f, ...) 夹了负数：当模型原点很远（例如 SHARP 偶发大尺度点云
+    // 中心 z=67m、近面 7m）时偏移被钳成 0，模型停在 7m 外，切割包围盒超出 6m 射线射程，
+    // 手就永远打不到点。允许负偏移才能把近面拉回 SCENE_MIN_DISTANCE。
     return if (scene) {
-        maxOf(0f, SCENE_MIN_DISTANCE - scale * nearLocal)
+        SCENE_MIN_DISTANCE - scale * nearLocal
     } else {
         TARGET_DISTANCE - scale * nearLocal
     }

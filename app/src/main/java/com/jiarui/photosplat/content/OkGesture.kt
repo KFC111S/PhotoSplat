@@ -7,9 +7,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import com.jiarui.photosplat.data.SharedHandTracking
 import com.pico.spatial.tracking.hand.HandJoint
 import com.pico.spatial.tracking.hand.HandPose
-import com.pico.spatial.tracking.hand.HandTrackingProvider
 import kotlinx.coroutines.delay
 
 private const val TAG = "PhotoSplat"
@@ -48,13 +48,13 @@ fun OkGestureDetector(
     onHoldProgress: ((Float) -> Unit)? = null,
     onTrigger: () -> Unit,
 ) {
-    val hands = remember { HandTrackingProvider() }
+    val hands = remember { SharedHandTracking.provider }
     val currentTrigger by rememberUpdatedState(onTrigger)
     val currentHold by rememberUpdatedState(onHoldProgress)
 
     DisposableEffect(Unit) {
-        hands.start()
-        onDispose { hands.stop() }
+        SharedHandTracking.acquire()
+        onDispose { SharedHandTracking.release() }
     }
 
     LaunchedEffect(Unit) {

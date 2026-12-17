@@ -25,6 +25,7 @@ import com.jiarui.photosplat.data.AppAnchor
 import com.jiarui.photosplat.data.CutSession
 import com.jiarui.photosplat.data.EyeGazeProvider
 import com.jiarui.photosplat.data.ModelSelection
+import com.jiarui.photosplat.data.SharedHandTracking
 import com.jiarui.photosplat.data.SharpClient
 import com.jiarui.photosplat.data.SpaceMode
 import com.jiarui.photosplat.data.SplatCatalog
@@ -156,7 +157,7 @@ private fun ModelStage(model: SplatModel) {
     val navigator = LocalSpatialNavigator.current
     val scope = rememberCoroutineScope()
     val hmd = remember { HMDTrackingProvider() }
-    val hands = remember { HandTrackingProvider() }
+    val hands = remember { SharedHandTracking.provider }
     val context = LocalContext.current
     val density = LocalDensity.current
     val converter = LocalPhysicalLengthConverter.current
@@ -190,6 +191,11 @@ private fun ModelStage(model: SplatModel) {
     var cutStatus by remember(model.id) { mutableStateOf("") }
     var cutPlane by remember(model.id) { mutableStateOf<CutPlane?>(null) }
     var cutBusy by remember(model.id) { mutableStateOf(false) }
+    // 当前画面里显示的到底是不是切过的版本（_cut.ply）。
+    // 不能只看 model.assetPath：Stage 内原地重载切割模型后 assetPath 仍是原始路径。
+    var showingCut by remember(model.id) {
+        mutableStateOf(File(model.assetPath).nameWithoutExtension.endsWith("_cut"))
+    }
     // 切面两侧在用户视角里的方位名（保留上方/下方 或 左/右）
     var cutLabels by remember(model.id) { mutableStateOf("保留上方" to "保留下方") }
     var cutPanelEntity by remember(model.id) { mutableStateOf<Entity?>(null) }
@@ -532,8 +538,9 @@ private fun ModelStage(model: SplatModel) {
 
         entity = node
         old?.destroy()
+        showingCut = File(path).nameWithoutExtension.endsWith("_cut")
         applyTransform()
-        Log.i(TAG, "cut model reloaded: $path")
+        Log.i(TAG, "cut model reloaded: $path showingCut=$showingCut")
     }
 
     /** 撤销服务端所有裁切，并把本地原始模型重新加载回来。 */
@@ -594,6 +601,15 @@ private fun ModelStage(model: SplatModel) {
         cutStatus = "切割中…"
         scope.launch {
             val cut = withContext(Dispatchers.IO) {
+                // 如果用户是从画廊重新打开了原始模型（showingCut=false），但服务端任务还记着
+                // 上一次的 cut_path，服务端会拿切过的残模型来算这一刀，坐标系对不上，
+                // 结果不是误报“几乎删光模型”就是切错。先 reset 服务端裁切状态，从原模型开始切。
+                if (!showingCut) {
+                    val reset = SharpClient.resetCut(jobId)
+                    if (reset.isFailure) {
+                        Log.w(TAG, "pre-cut reset failed: ${reset.exceptionOrNull()?.message}")
+                    }
+                }
                 SharpClient.cut(
                     jobId,
                     listOf(pm.x, pm.y, pm.z),
@@ -633,13 +649,18 @@ private fun ModelStage(model: SplatModel) {
 
     DisposableEffect(Unit) {
         hmd.start()
-        val startResult = hands.start()
+        val startResult = SharedHandTracking.acquire()
         val eyeOk = eyeGaze.start()
         Log.i(TAG, "hands start=$startResult support=${hands.supportState.value} eye=$eyeOk")
         onDispose {
             hmd.stop()
-            hands.stop()
+            SharedHandTracking.release()
             eyeGaze.stop()
+            // 先断开高斯资源引用，再销毁实体：退出模型时把大块点云/GPU 资源尽早释放，
+            // 避免连续查看多个模型后内存越积越多导致卡顿。
+            entity?.components[GaussianSplattingComponent::class.java]?.let { splat ->
+                runCatching { splat.gaussianSplattingResource = null }
+            }
             entity?.destroy()
             entity = null
             // 面板也是我们自己加的实体，不销毁会留在 Stage 里挡住下一个模型
@@ -775,6 +796,7 @@ private fun ModelStage(model: SplatModel) {
                     },
                     onExit = {
                         ModelSelection.stageOpen = false
+                        val exitSession = ModelSelection.sessionId
                         scope.launch {
                             // 先把之前隐藏的窗口恢复出来，再关闭 Stage：
                             // SDK 规定 restoreWindowContainer 只有在 Stage 还开着时才生效，
@@ -782,18 +804,33 @@ private fun ModelStage(model: SplatModel) {
                             restoreOtherWindows(navigator)
                             val restored = navigator.restoreWindowContainer(GALLERY_CONTAINER_ID)
                             Log.i(TAG, "restore gallery window=$restored")
-                            // 看完模型先回到共享空间，否则 PICO 系统 UI 一直是隐藏的
-                            navigator.exitToSharedSpace(context)
-
-                            // 但浏览器窗口还开着的话，OK 手势必须有 Full Space 才能拿到手部数据，
-                            // 所以退出模型后要把 AMBIENT Stage 重新打开，别把浏览器的独占模式带走。
                             if (SpaceMode.browserOpen) {
-                                navigator.openStage(
-                                    SplatCatalog.AMBIENT_STAGE_ID,
-                                    com.pico.spatial.ui.platform.containers.StageStyle.Mixed,
-                                )
-                                SpaceMode.enter()
-                                Log.i(TAG, "browser still open → re-enter full space for OK gesture")
+                                // 浏览器还开着本来就需要 Full Space。这里不能走 exitToSharedSpace：
+                                // 它会空等最多 3 秒才返回，期间用户点开另一个模型的话，
+                                // 随后的 openStage(AMBIENT) 会和新 ModelStage 撞车，
+                                // SDK 报 "find stage onCreated > 1" 并把 ModelStage 直接关掉（表现为闪退）。
+                                runCatching { navigator.closeStage() }
+                                delay(400)
+                                // 等待期间用户已经选了新模型就把 Stage 让给新模型
+                                if (ModelSelection.sessionId == exitSession && !ModelSelection.stageOpen) {
+                                    runCatching {
+                                        navigator.openStage(
+                                            SplatCatalog.AMBIENT_STAGE_ID,
+                                            com.pico.spatial.ui.platform.containers.StageStyle.Mixed,
+                                        )
+                                    }
+                                    SpaceMode.enter()
+                                    Log.i(TAG, "browser still open → re-enter full space for OK gesture")
+                                } else {
+                                    Log.i(
+                                        TAG,
+                                        "skip re-open ambient: model switched session=" +
+                                            "${ModelSelection.sessionId} exit=$exitSession",
+                                    )
+                                }
+                            } else {
+                                // 看完模型先回到共享空间，否则 PICO 系统 UI 一直是隐藏的
+                                navigator.exitToSharedSpace(context)
                             }
                         }
                     },
@@ -816,7 +853,7 @@ private fun ModelStage(model: SplatModel) {
                     otherLabel = cutLabels.second,
                     // 只认"当前加载的这个模型是不是 _cut 版本"。
                     // 之前查本地 <id>_cut.ply 是否存在，导致上次切过、这次打开原图也报警。
-                    alreadyCut = File(model.assetPath).nameWithoutExtension.endsWith("_cut"),
+                    alreadyCut = showingCut,
                     onKeep = { applyCut(true) },
                     onOther = { applyCut(false) },
                     onUndoCut = { undoCut() },
