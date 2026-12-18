@@ -20,8 +20,11 @@ internal const val TARGET_SIZE = 1.8f
 /** generated 模型固定放大倍率：原始 1:1 尺寸整体 ×2.9，不按包围盒归一化，保持模型间相对大小。 */
 internal const val GENERATED_MODEL_SCALE = 2.9f
 
-/** 目标距离：模型近面到用户之间的距离（米）。 */
-internal const val TARGET_DISTANCE = 1.0f
+/**
+ * 目标距离：模型近面到用户之间的距离（米）。
+ * 必须大于控制面板距离(1.1m)并留出安全间隙，否则模型碰撞盒会挡在面板前面导致 UI 点不到。
+ */
+internal const val TARGET_DISTANCE = 1.35f
 
 /** 场景最小距离：1:1 的场景至少离用户这么远，避免点云怼到脸上。 */
 internal const val SCENE_MIN_DISTANCE = 1.6f

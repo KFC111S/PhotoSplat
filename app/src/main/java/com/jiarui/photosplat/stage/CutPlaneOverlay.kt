@@ -2,12 +2,15 @@ package com.jiarui.photosplat.stage
 
 import android.util.Log
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -268,6 +271,8 @@ internal fun CutConfirmPanel(
     keepLabel: String,
     otherLabel: String,
     alreadyCut: Boolean,
+    selectedHand: String,
+    onSelectHand: (String) -> Unit,
     onKeep: () -> Unit,
     onOther: () -> Unit,
     onUndoCut: () -> Unit,
@@ -280,32 +285,66 @@ internal fun CutConfirmPanel(
             .padding(horizontal = 26.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("确认切割", fontSize = 30.sp, color = Color(0xFF8CE0A0))
-        Text(status, fontSize = 20.sp, color = Color(0xCCFFFFFF))
+        Text("确认切割", fontSize = 30.sp, color = Color.White)
+        Text(status, fontSize = 20.sp, color = Color.White)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            HandSelectButton(
+                label = "左手切割",
+                selected = selectedHand == "L",
+                onClick = { if (!busy) onSelectHand("L") },
+            )
+            HandSelectButton(
+                label = "右手切割",
+                selected = selectedHand == "R",
+                onClick = { if (!busy) onSelectHand("R") },
+            )
+        }
         if (isEmulatorDevice()) {
             Text(
                 "模拟器：直接点下面两个按钮，自动从中间切线",
                 fontSize = 16.sp,
-                color = Color(0xFF8CE0A0),
+                color = Color.White,
             )
         }
         if (alreadyCut) {
             Text(
                 "⚠ 模型已经切过，再切可能没有效果",
                 fontSize = 16.sp,
-                color = Color(0xFFFF9F6B),
+                color = Color.White,
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = { if (!busy) onKeep() }) { Text(keepLabel, fontSize = 20.sp) }
-            Button(onClick = { if (!busy) onOther() }) { Text(otherLabel, fontSize = 20.sp) }
+            Button(onClick = { if (!busy) onKeep() }) { Text(keepLabel, fontSize = 20.sp, color = Color.White) }
+            Button(onClick = { if (!busy) onOther() }) { Text(otherLabel, fontSize = 20.sp, color = Color.White) }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (alreadyCut) {
-                Button(onClick = { if (!busy) onUndoCut() }) { Text("撤销切割", fontSize = 20.sp) }
+                Button(onClick = { if (!busy) onUndoCut() }) { Text("撤销切割", fontSize = 20.sp, color = Color.White) }
             }
-            Button(onClick = { if (!busy) onRedraw() }) { Text("重新画线", fontSize = 20.sp) }
-            Button(onClick = { if (!busy) onCancel() }) { Text("取消", fontSize = 20.sp) }
+            Button(onClick = { if (!busy) onRedraw() }) { Text("重新画线", fontSize = 20.sp, color = Color.White) }
+            Button(onClick = { if (!busy) onCancel() }) { Text("取消", fontSize = 20.sp, color = Color.White) }
         }
+    }
+}
+
+/** 切割手选择按钮：选中时绿色高亮。 */
+@androidx.compose.runtime.Composable
+private fun HandSelectButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (selected) Color(0xFF2E9E5B) else Color(0x33FFFFFF))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+    ) {
+        Text(
+            if (selected) "✓ $label" else label,
+            fontSize = 20.sp,
+            color = Color.White,
+        )
     }
 }

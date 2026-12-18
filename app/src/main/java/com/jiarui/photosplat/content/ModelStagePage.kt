@@ -2,6 +2,7 @@ package com.jiarui.photosplat.content
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import org.json.JSONObject
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
@@ -180,7 +181,8 @@ private fun ModelStage(model: SplatModel) {
     val sampleScaleMul = 5.92186f
     val modelBaseOffset = remember(model.id) {
         when {
-            model.id == "tree" -> Vector3(-0.0415f, 0.2197f, -0.26f)
+            // z=-0.26 是当时按 TARGET_DISTANCE=1.0 调的；现在 TARGET_DISTANCE=1.35，减 0.35 保持原位置不变
+            model.id == "tree" -> Vector3(-0.0415f, 0.2197f, -0.26f - 0.35f)
             isSampleModel -> Vector3(0f, 0f, -0.26f)
             else -> Vector3.ZERO
         }
@@ -206,6 +208,8 @@ private fun ModelStage(model: SplatModel) {
     // 退出切割后主面板的点击冷却，避免"退出切割"的松手打到主面板的"退出"
     var panelReady by remember(model.id) { mutableStateOf(true) }
     var cutStatus by remember(model.id) { mutableStateOf("") }
+    // 切割手选择："L" 左手 / "R" 右手（默认右手），只允许选中手起笔
+    var cutHand by remember(model.id) { mutableStateOf("R") }
     var cutPlane by remember(model.id) { mutableStateOf<CutPlane?>(null) }
     var cutBusy by remember(model.id) { mutableStateOf(false) }
     // 当前画面里显示的到底是不是切过的版本（_cut.ply）。
@@ -300,7 +304,8 @@ private fun ModelStage(model: SplatModel) {
         // 切割模式只留切割面板，避免两个面板叠在同一处
         panelEntity?.enabled = !cutMode
 
-        StageLayout.applyCutPanelTransform(eye, yaw, cutPanelDistanceNow()) { position, rotation ->
+        // 切割面板与模型主面板放在同一位置/朝向上（包含拖动偏移），切过去时面板不会跳位置
+        StageLayout.applyPanelTransform(eye, yaw, panelDragX, panelDragY) { position, rotation ->
             cutPanelEntity?.components[TransformComponent::class.java]?.apply {
                 setQuaternion(rotation)
                 setPosition(position)
@@ -339,7 +344,14 @@ private fun ModelStage(model: SplatModel) {
 
     /** 服务端任务 id：本地文件名去掉 _cut 后缀。 */
     fun cutJobId(): String? {
-        if (!model.fromStorage) return null
+        if (!model.fromStorage) {
+            // 示例模型本身不是本地任务，但「美食」「上海街道」来自服务端上传，复用其服务端任务 id 即可切割
+            return when (model.id) {
+                "tree" -> "bb70e4d4"
+                "expo" -> "6830c5dd"
+                else -> null
+            }
+        }
         val name = File(model.assetPath).nameWithoutExtension
         return name.removeSuffix("_cut").takeIf { it.isNotBlank() }
     }
@@ -394,16 +406,18 @@ private fun ModelStage(model: SplatModel) {
             placement.center.z * s * zSign,
         )
         val pivotBase = baseQ.rotateVector(pivot)
+        // 必须和 applyTransform 完全一致：场景分支不夹 0，并包含 modelBaseOffset，
+        // 否则切割包围盒会相对实际模型偏移，落点位置和其它模型对不上。
         val offset = if (placement.nearUnit != 0f) {
-            if (placement.isScene) maxOf(0f, SCENE_MIN_DISTANCE - s * placement.nearUnit)
+            if (placement.isScene) SCENE_MIN_DISTANCE - s * placement.nearUnit
             else TARGET_DISTANCE - s * placement.nearUnit
         } else {
             offsetFor(placement.center, placement.size, s)
         }
         return Vector3(
-            eye.x + base.x * offset + userOffset.x + pivotBase.x,
-            eye.y + base.y * offset + userOffset.y + pivotBase.y,
-            eye.z + base.z * offset + userOffset.z + pivotBase.z,
+            eye.x + base.x * offset + userOffset.x + modelBaseOffset.x + pivotBase.x,
+            eye.y + base.y * offset + userOffset.y + modelBaseOffset.y + pivotBase.y,
+            eye.z + base.z * offset + userOffset.z + modelBaseOffset.z + pivotBase.z,
         )
     }
 
@@ -416,16 +430,7 @@ private fun ModelStage(model: SplatModel) {
             override val modelBoundsCenter: Vector3 get() = cutBoundsCenter
             override val modelBoundsHalfExtent: Vector3 get() = cutBoundsHalfExtent
             override val panelCenterStage: Vector3
-                get() {
-                    val fwd = EulerAngles(0f, yaw, 0f).toQuat()
-                        .rotateVector(Vector3(0f, 0f, -1f))
-                    val dist = cutPanelDistanceNow()
-                    return Vector3(
-                        eye.x + fwd.x * dist,
-                        eye.y - StageLayout.CUT_PANEL_EYE_DOWN,
-                        eye.z + fwd.z * dist,
-                    )
-                }
+                get() = StageLayout.panelWorldPosition(eye, yaw, panelDragX, panelDragY)
 
             // 光球/连线只做视觉：沿「眼睛→点」视线往用户方向拉近 18cm 渲染，
             // 模型放大后高斯表面会略微凸出碰撞盒表面，不拉近会被挡；切面本身仍用原点位。
@@ -504,6 +509,7 @@ private fun ModelStage(model: SplatModel) {
         cutMode = true
         cutBusy = false
         cutLabels = "保留上方" to "保留下方"
+        cutController.setAllowedHand(cutHand)
         cutController.begin()
         applyTransform()
         Log.i(TAG, "cut mode bounds center=$cutBoundsCenter half=$cutBoundsHalfExtent")
@@ -654,11 +660,24 @@ private fun ModelStage(model: SplatModel) {
      */
     fun sendToAiEdit() {
         val jobId = cutJobId()
-        val imagePath = if (showingCut && jobId != null) {
+        var imagePath = if (showingCut && jobId != null) {
             CutSession.previewFile?.takeIf { File(it).isFile }
                 ?: File(context.filesDir, "cuts/$jobId.png").takeIf { it.isFile }?.absolutePath
         } else {
             model.thumbFile?.takeIf { File(it).isFile }
+        }
+        // 示例模型没有本地缩略图文件：用打包在 assets 里的预览图作为 AI 改图底图
+        if (imagePath == null && model.thumbAsset.isNotBlank()) {
+            val bmp = runCatching {
+                context.assets.open(model.thumbAsset).use(BitmapFactory::decodeStream)
+            }.getOrNull()
+            if (bmp != null) {
+                val out = File(context.cacheDir, "example_${model.id}.jpg")
+                runCatching {
+                    out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                }
+                if (out.isFile) imagePath = out.absolutePath
+            }
         }
         Log.i(TAG, "sendToAiEdit showingCut=$showingCut jobId=$jobId thumb=${model.thumbFile} imagePath=$imagePath")
         if (imagePath == null) {
@@ -795,10 +814,41 @@ private fun ModelStage(model: SplatModel) {
                 cutBusy = false
                 return@launch
             }
-            // 重新拉一张切完的 2D 预览图，作为「生成」窗口里 AI 二次改图的底图
+            // 切割结果底图：优先在「原图」上按切面切一刀（保持原图像素，只把切掉的一侧涂黑），
+            // 而不是用 3D 模型缩略图/渲染图；原图不存在或拿不到相机参数时才回退服务端渲染预览。
             val cutsDir = File(context.filesDir, "cuts").apply { mkdirs() }
             val previewFile = File(cutsDir, "$jobId.png")
-            withContext(Dispatchers.IO) { SharpClient.downloadPreview(jobId, previewFile) }
+            val originalFile = File(context.filesDir, "models/$jobId.jpg")
+            val fPxStatus = withContext(Dispatchers.IO) {
+                runCatching { SharpClient.statusBody(jobId).getOrNull() }
+                    .getOrNull()
+                    ?.let { body -> runCatching { JSONObject(body).optDouble("f_px", 0.0).toFloat() }.getOrNull() }
+                    ?: 0f
+            }
+            val srcBmp = if (originalFile.isFile) {
+                withContext(Dispatchers.IO) { BitmapFactory.decodeFile(originalFile.absolutePath) }
+            } else null
+            // 老任务 meta 里 f_px 是 0：服务端统一按 f_px = 1.2 * 图像宽度 生成，按这个兜底
+            val fPx = when {
+                fPxStatus > 1f -> fPxStatus
+                srcBmp != null -> srcBmp.width * 1.2f
+                else -> 0f
+            }
+            if (srcBmp != null && fPx > 1f) {
+                val cutBmp = withContext(Dispatchers.IO) {
+                    makeCutOriginalPreview(srcBmp, fPx, pm, nm, keepPositive, placement.center.z)
+                }
+                withContext(Dispatchers.IO) {
+                    previewFile.outputStream().use { cutBmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                }
+                Log.i(
+                    TAG,
+                    "cut preview from original image job=$jobId f_px=$fPx size=${srcBmp.width}x${srcBmp.height} plane=(${pm.x},${pm.y},${pm.z}) n=(${nm.x},${nm.y},${nm.z}) keepPositive=$keepPositive",
+                )
+            } else {
+                Log.i(TAG, "cut preview fallback to server render job=$jobId original=${originalFile.isFile} fPx=$fPx")
+                withContext(Dispatchers.IO) { SharpClient.downloadPreview(jobId, previewFile) }
+            }
             CutSession.update(
                 jobId = jobId,
                 originalPath = File(context.filesDir, "models/$jobId.ply").absolutePath,
@@ -889,19 +939,30 @@ private fun ModelStage(model: SplatModel) {
                 ) { value ->
                     var changed = false
 
-                    // 视图局部坐标：x 向右、y 向下、z 为手势深度，统一换算成米后累加
-                    val drag = value.dragAmount
-                    if (drag.x != 0f || drag.y != 0f || drag.z != 0f) {
-                        userOffset = Vector3(
-                            userOffset.x + drag.x.pxToMeters(density, converter),
-                            userOffset.y - drag.y.pxToMeters(density, converter),
-                            userOffset.z + drag.z.pxToMeters(density, converter),
-                        )
+                    val scaling = value.scaleValue.isFinite() && value.scaleValue != 1f
+                    if (scaling) {
+                        // 双手缩放帧只做缩放，忽略同时上报的 dragAmount：
+                        // 两指往中间挤时 drag.z 会把模型往用户方向拉，看起来像"飞过来变大"。
+                        // tree 最小可缩回到 1 倍原始尺寸；desk/expo 原始包围盒本身是 8~17m 甚至更大的场景，
+                        // 缩到 1 倍仍然很大，所以给更小下限让它们能缩到很小；最大倍率不变（2.5）
+                        val minZoom = when {
+                            model.id == "tree" -> 1f / sampleScaleMul
+                            !model.fromStorage -> 0.005f
+                            else -> 0.2f
+                        }
+                        zoom = (zoom * value.scaleValue).coerceIn(minZoom, 2.5f)
                         changed = true
-                    }
-                    if (value.scaleValue.isFinite() && value.scaleValue != 1f) {
-                        zoom = (zoom * value.scaleValue).coerceIn(0.2f, 2.5f)
-                        changed = true
+                    } else {
+                        // 单手拖拽只做上下左右（x/y）移动，不再叠加 z 深度，避免模型被拖到面前
+                        val drag = value.dragAmount
+                        if (drag.x != 0f || drag.y != 0f) {
+                            userOffset = Vector3(
+                                userOffset.x + drag.x.pxToMeters(density, converter),
+                                userOffset.y - drag.y.pxToMeters(density, converter),
+                                userOffset.z,
+                            )
+                            changed = true
+                        }
                     }
                     // 按需求：模型允许拖动/缩放，但不做旋转
                     if (changed) applyTransform()
@@ -916,8 +977,9 @@ private fun ModelStage(model: SplatModel) {
                     revealed = revealed,
                     handHint = handHint,
                     status = status,
-                    canCut = model.fromStorage,
-                    canAiEdit = model.fromStorage && !cutMode && (model.thumbFile != null || showingCut),
+                    // 示例模型也显示切割 / AI 改图入口，面板与生成模型保持一致
+                    canCut = true,
+                    canAiEdit = !cutMode,
                     onAiEdit = { sendToAiEdit() },
                     canSave = model.fromStorage && !savedToWorkbench && isDraft(),
                     onSave = { saveToWorkbench() },
@@ -991,6 +1053,13 @@ private fun ModelStage(model: SplatModel) {
                     // 只认"当前加载的这个模型是不是 _cut 版本"。
                     // 之前查本地 <id>_cut.ply 是否存在，导致上次切过、这次打开原图也报警。
                     alreadyCut = showingCut,
+                    selectedHand = cutHand,
+                    onSelectHand = { side ->
+                        cutHand = side
+                        cutController.setAllowedHand(side)
+                        cutOverlay.hideLine()
+                        cutPlane = null
+                    },
                     onKeep = { applyCut(true) },
                     onOther = { applyCut(false) },
                     onUndoCut = { undoCut() },
@@ -1252,6 +1321,49 @@ private fun ModelStage(model: SplatModel) {
 
 
 /** 卡片阶段隐藏其它窗口（窗口层永远盖在 3D 之上，不收起会挡住照片卡片）。 */
+/**
+ * 在原图（SHARP 输入相机坐标）上按切面切一刀：把被切掉的一侧像素涂黑，保留侧保持原图像素。
+ * 模型本地坐标即 OpenCV 相机坐标：u = w/2 + f*x/z, v = h/2 + f*y/z。
+ * 用切点深度 z=pm.z 近似表面深度，逐像素判断所在切面侧。
+ */
+private fun makeCutOriginalPreview(
+    src: Bitmap,
+    fPx: Float,
+    point: Vector3,
+    normal: Vector3,
+    keepPositive: Boolean,
+    modelCenterZ: Float,
+): Bitmap {
+    val w = src.width
+    val h = src.height
+    val out = src.copy(Bitmap.Config.ARGB_8888, true)
+    val px = IntArray(w * h)
+    src.getPixels(px, 0, w, 0, 0, w, h)
+    val cx = (w - 1) * 0.5f
+    val cy = (h - 1) * 0.5f
+    // 用模型可视中心的深度近似表面深度，比用切点深度更贴近实际成像平面
+    val z0 = when {
+        modelCenterZ > 0.05f -> modelCenterZ
+        point.z > 0.05f -> point.z
+        else -> 1.0f
+    }
+    val ax = z0 / fPx * normal.x
+    val ay = z0 / fPx * normal.y
+    val az = z0 * normal.z
+    val baseX = -cx * ax - cy * ay + az - Vector3.dot(point, normal)
+    for (y in 0 until h) {
+        val row = y * w
+        var s = baseX + y * ay
+        for (x in 0 until w) {
+            val keep = if (keepPositive) s >= 0f else s <= 0f
+            if (!keep) px[row + x] = 255 shl 24 // 0xFF000000 黑色
+            s += ax
+        }
+    }
+    out.setPixels(px, 0, w, 0, 0, w, h)
+    return out
+}
+
 private fun hideOtherWindows(navigator: com.pico.spatial.ui.platform.containers.SpatialNavigator): Boolean {
     var galleryHidden = false
     listOf(

@@ -728,9 +728,6 @@ fun UploadPage() {
                     .background(Color(0xFF26262C), RoundedCornerShape(12.dp))
                     .padding(horizontal = 16.dp, vertical = 12.dp),
             )
-            Button(onClick = { startEdit() }, enabled = !editBusy && !busy) {
-                Text(if (editBusy) "生图中…" else "AI 生图", fontSize = 20.sp)
-            }
         }
 
         if (!cutMode) {
@@ -761,6 +758,9 @@ fun UploadPage() {
                         }
                     }
                 }) { Text("用最新截图", fontSize = 20.sp) }
+                Button(onClick = { startEdit() }, enabled = !editBusy && !busy) {
+                    Text(if (editBusy) "生图中…" else "AI 生图", fontSize = 20.sp)
+                }
                 Button(
                     onClick = {
                         // 有 AI 改图结果就重建它，否则重建原图

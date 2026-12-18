@@ -251,12 +251,12 @@ fun GalleryPage() {
                     text = "拾境工作台",
                     fontSize = 44.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = colors.labelPrimary,
+                    color = Color.White,
                 )
                 Text(
                     text = "图片 → 高斯场景 → 手势裁切 → AI 再创作",
                     fontSize = 24.sp,
-                    color = colors.labelSecondary,
+                    color = Color.White,
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -287,13 +287,13 @@ fun GalleryPage() {
                         text = "我的作品",
                         fontSize = 30.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = colors.labelPrimary,
+                        color = Color.White,
                     )
                     if (generated.isEmpty()) {
                         Text(
                             text = "在「生成」窗口上传照片，重建完成后会出现在这里。",
                             fontSize = 18.sp,
-                            color = colors.labelSecondary,
+                            color = Color.White,
                         )
                     }
                 }
@@ -313,7 +313,7 @@ fun GalleryPage() {
                     text = "示例模型",
                     fontSize = 30.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = colors.labelPrimary,
+                    color = Color.White,
                     modifier = Modifier.padding(top = 8.dp),
                 )
             }
@@ -325,7 +325,7 @@ fun GalleryPage() {
         Text(
             text = "点击模型进入沉浸查看：单指捏合拖动、双手捏合缩放/旋转，画廊窗口保持打开。",
             fontSize = 20.sp,
-            color = colors.labelTertiary,
+            color = Color.White,
         )
     }
         // 1dp 的 SpatialView 只为拿到窗口的坐标空间：
@@ -358,8 +358,8 @@ fun GalleryPage() {
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Text("确认删除该模型吗？", fontSize = 28.sp, color = colors.labelPrimary)
-                    Text(model.subtitle, fontSize = 18.sp, color = colors.labelSecondary)
+                    Text("确认删除该模型吗？", fontSize = 28.sp, color = Color.White)
+                    Text(model.subtitle, fontSize = 18.sp, color = Color.White)
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         Button(onClick = { pendingDelete = null }) {
                             Text("取消", fontSize = 20.sp)
@@ -463,7 +463,7 @@ private fun ModelCard(
             text = model.title,
             fontSize = 28.sp,
             fontWeight = FontWeight.Medium,
-            color = colors.labelPrimary,
+            color = Color.White,
         )
         Text(
             text = if (model.gaussianCount.isBlank() || model.gaussianCount == "—") {
@@ -472,7 +472,7 @@ private fun ModelCard(
                 "${model.subtitle} · ${model.gaussianCount} 高斯点"
             },
             fontSize = 18.sp,
-            color = colors.labelSecondary,
+            color = Color.White,
         )
         Row(
             modifier = Modifier.fillMaxWidth(),

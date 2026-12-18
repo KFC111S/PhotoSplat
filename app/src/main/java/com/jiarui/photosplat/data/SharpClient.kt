@@ -83,6 +83,9 @@ object SharpClient {
     fun download(id: String, dest: File): Result<File> =
         downloadUrl("$BASE_URL/v1/models/${id}_core.ply", dest)
 
+    /** 获取任务状态 JSON（含 f_px 等相机参数，用于把切割投影回原图）。 */
+    fun statusBody(id: String): Result<String> = runCatching { get("$BASE_URL/v1/status/$id") }
+
     /** 下载裁切后的 <id>_cut.ply。 */
     fun downloadCut(id: String, dest: File): Result<File> =
         downloadUrl("$BASE_URL/v1/models/${id}_cut.ply", dest)
