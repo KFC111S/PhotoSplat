@@ -69,10 +69,13 @@ internal fun scaleFor(size: Vector3): Float {
     return if (isScene(size)) 1f else TARGET_SIZE / maxOf(SIZE_EPSILON, maxDim)
 }
 
-/** generated 模型专用：不管是否被判成场景，最大边都归一化到 [REVEAL_MODEL_MAX_SIZE]。 */
+/**
+ * generated 模型专用：不管是否被判成场景，最大边小于 [REVEAL_MODEL_MAX_SIZE] 的放大到该尺寸；
+ * 原本就比它大的模型保持 1:1（scale=1），不能反而缩小。
+ */
 internal fun scaleForGenerated(size: Vector3): Float {
     val maxDim = maxOf(size.x, size.y, size.z, SIZE_EPSILON)
-    return REVEAL_MODEL_MAX_SIZE / maxDim
+    return maxOf(1f, REVEAL_MODEL_MAX_SIZE / maxDim)
 }
 
 /** 让最近的内容落在 [TARGET_DISTANCE] 上（场景至少 [SCENE_MIN_DISTANCE]）。 */
