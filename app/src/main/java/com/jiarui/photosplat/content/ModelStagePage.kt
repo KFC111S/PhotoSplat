@@ -1206,7 +1206,7 @@ private fun ModelStage(model: SplatModel) {
                 // generated 模型固定等比放大 GENERATED_MODEL_SCALE 倍（原始 1:1 ×2.9，不归一化）；
                 // 其余模型（内置示例）按 tree 调好的倍数等比放大。
                 val isGeneratedModel = model.id == "generated" || model.id.startsWith("gen:")
-                val scale = if (isGeneratedModel) {
+                val scale = model.scaleOverride ?: if (isGeneratedModel) {
                     GENERATED_MODEL_SCALE
                 } else {
                     scaleFor(size) * sampleScaleMul

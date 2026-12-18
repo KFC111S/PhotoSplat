@@ -19,6 +19,8 @@ data class SplatModel(
     val yDown: Boolean = false,
     /** 本地生成模型的缩略图文件（绝对路径）；为空时回退到 assets 的 [thumbAsset]。 */
     val thumbFile: String? = null,
+    /** 覆盖默认缩放：设置后 placement 直接用这个倍率，不再走 scaleFor/固定倍率规则。 */
+    val scaleOverride: Float? = null,
 )
 
 object SplatCatalog {
@@ -58,13 +60,14 @@ object SplatCatalog {
         ),
         SplatModel(
             id = "desk",
-            title = "挪威街道",
+            title = "雪中列车",
             subtitle = "午后的窗边工位",
             assetPath = "gallery/desk.ply",
             thumbAsset = "gallery/desk.jpg",
-            gaussianCount = "54.9 万",
-            // SHARP 导出的 PLY 是 OpenCV 坐标（y 向下），需要翻转 y
+            gaussianCount = "61.8 万",
+            // 与「我的重建」完全一致：y 翻转同本地模型路径、固定 2.9 倍缩放（复刻生成模型路径）
             yDown = true,
+            scaleOverride = 2.9f,
         ),
         SplatModel(
             id = "expo",
