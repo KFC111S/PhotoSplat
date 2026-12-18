@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -78,43 +80,70 @@ internal fun StagePanel(
             Text("≡ 拖动面板", fontSize = 16.sp, color = Color(0x99FFFFFF))
         }
 
-        Text(title, fontSize = 40.sp, color = Color.White)
-        Text(
-            "$subtitle · $gaussianCount 高斯点",
-            fontSize = 22.sp,
-            color = Color(0xB3FFFFFF),
-        )
-        Text(status, fontSize = 20.sp, color = Color(0xCCFFFFFF))
-
         if (revealed) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(onClick = onZoomOut) { Text("缩小", fontSize = 20.sp) }
-                    Button(onClick = onZoomIn) { Text("放大", fontSize = 20.sp) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (canCut) {
-                        Button(onClick = onCut) { Text("切割", fontSize = 20.sp) }
-                    }
-                    Button(onClick = onExit) { Text("退出", fontSize = 20.sp) }
-                }
-                if (canAiEdit || canSave) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (canAiEdit) {
-                            Button(onClick = onAiEdit) { Text("AI 改图", fontSize = 20.sp) }
+            // 左列：标题/状态/操作按钮；右列：手势提示文字（面板右侧留白区）
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(32.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(title, fontSize = 40.sp, color = Color.White)
+                    Text(
+                        "$subtitle · $gaussianCount 高斯点",
+                        fontSize = 22.sp,
+                        color = Color(0xB3FFFFFF),
+                    )
+                    Text(status, fontSize = 20.sp, color = Color(0xCCFFFFFF))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (canCut) {
+                                Button(onClick = onCut) { Text("切割", fontSize = 20.sp) }
+                            }
+                            Button(onClick = onExit) { Text("退出", fontSize = 20.sp) }
                         }
-                        if (canSave) {
-                            Button(onClick = onSave) { Text("保存", fontSize = 20.sp) }
+                        if (canAiEdit || canSave) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (canAiEdit) {
+                                    Button(onClick = onAiEdit) { Text("AI 改图", fontSize = 20.sp) }
+                                }
+                                if (canSave) {
+                                    Button(onClick = onSave) { Text("保存", fontSize = 20.sp) }
+                                }
+                            }
                         }
                     }
+                }
+
+                Column(
+                    modifier = Modifier.width(300.dp).padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.End,
+                ) {
+                    Text(
+                        "双手捏合模型拖拽可以放大缩小",
+                        fontSize = 18.sp,
+                        color = Color(0x99FFFFFF),
+                    )
+                    Text(
+                        "单手拖拽可以上下左右移动模型",
+                        fontSize = 18.sp,
+                        color = Color(0x99FFFFFF),
+                    )
                 }
             }
-            Text(
-                "模型自动面向你 · 可拖动/双手缩放 · 拖动手柄移动面板",
-                fontSize = 18.sp,
-                color = Color(0x99FFFFFF),
-            )
         } else {
+            Text(title, fontSize = 40.sp, color = Color.White)
+            Text(
+                "$subtitle · $gaussianCount 高斯点",
+                fontSize = 22.sp,
+                color = Color(0xB3FFFFFF),
+            )
+            Text(status, fontSize = 20.sp, color = Color(0xCCFFFFFF))
             Text(handHint, fontSize = 22.sp, color = Color(0xFFFFE0A3))
             Text(
                 "捏住照片后手不要松开；粒子到手心后张开手",

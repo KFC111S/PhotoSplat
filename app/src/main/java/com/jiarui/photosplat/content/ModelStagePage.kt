@@ -181,8 +181,6 @@ private fun ModelStage(model: SplatModel) {
     val modelBaseOffset = remember(model.id) {
         when {
             model.id == "tree" -> Vector3(-0.0415f, 0.2197f, -0.26f)
-            // expo 场景：叠加用户手动拖动后的手势结果 offset=(-0.7448, 0.1932, -5.2344)
-            model.id == "expo" -> Vector3(-0.7448f, 0.1932f, -0.26f - 5.2344f)
             isSampleModel -> Vector3(0f, 0f, -0.26f)
             else -> Vector3.ZERO
         }
@@ -266,14 +264,10 @@ private fun ModelStage(model: SplatModel) {
         } else {
             offsetFor(placement.center, placement.size, s)
         }
-        // expo 场景体积很大（放大后约 65×24×104m），近面贴太近会像钻进模型里；
-        // 整体再推远 2m，保持放大倍数不变。
-        val extraDistance = if (model.id == "expo") 2.0f else 0f
-        val placedOffset = offset + extraDistance
         val basePos = Vector3(
-            eye.x + forward.x * placedOffset + modelBaseOffset.x,
-            eye.y + forward.y * placedOffset + modelBaseOffset.y,
-            eye.z + forward.z * placedOffset + modelBaseOffset.z,
+            eye.x + forward.x * offset + modelBaseOffset.x,
+            eye.y + forward.y * offset + modelBaseOffset.y,
+            eye.z + forward.z * offset + modelBaseOffset.z,
         )
 
         // 用户旋转/缩放以模型可视中心为枢轴，避免绕拍摄原点甩动

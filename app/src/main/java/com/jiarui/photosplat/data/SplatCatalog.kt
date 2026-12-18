@@ -66,11 +66,13 @@ object SplatCatalog {
         ),
         SplatModel(
             id = "expo",
-            title = "游戏展会",
+            title = "上海街道",
             subtitle = "展会现场的光影与人群",
-            assetPath = "gallery/expo.spz",
+            assetPath = "gallery/expo.ply",
             thumbAsset = "gallery/expo.jpg",
-            gaussianCount = "100 万",
+            gaussianCount = "113 万",
+            // SHARP 导出的 PLY 是 OpenCV 坐标（y 向下），需要翻转 y
+            yDown = true,
         ),
     )
 
