@@ -412,15 +412,25 @@ private fun ModelStage(model: SplatModel) {
                     )
                 }
 
+            // 光球/连线只做视觉：沿「眼睛→点」视线往用户方向拉近 18cm 渲染，
+            // 模型放大后高斯表面会略微凸出碰撞盒表面，不拉近会被挡；切面本身仍用原点位。
+            fun displayPoint(p: Vector3): Vector3 {
+                val dx = p.x - eye.x; val dy = p.y - eye.y; val dz = p.z - eye.z
+                val len = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+                if (len < 1e-3f) return p
+                val k = ((len - 0.18f) / len).coerceAtLeast(0.2f)
+                return Vector3(eye.x + dx * k, eye.y + dy * k, eye.z + dz * k)
+            }
+
             override fun onCutMark2(point: Vector3?) {
                 val content = stageContent ?: return
-                cutOverlay.markPoint2(content, point)
+                cutOverlay.markPoint2(content, point?.let { displayPoint(it) })
             }
 
             override fun onCutMark(point: Vector3?) {
                 val content = stageContent ?: return
                 // 只清切割线，包围盒线框要一直留着
-                if (point == null) cutOverlay.hideLine() else cutOverlay.markPoint(content, point)
+                if (point == null) cutOverlay.hideLine() else cutOverlay.markPoint(content, displayPoint(point))
             }
 
             override fun onCutPlane(plane: CutPlane?) {
@@ -430,7 +440,14 @@ private fun ModelStage(model: SplatModel) {
                     cutOverlay.hideLine()
                 } else {
                     cutLabels = com.jiarui.photosplat.stage.cutSideLabels(plane, gazeStageDir())
-                    cutOverlay.showPlane(content, plane)
+                    cutOverlay.showPlane(
+                        content,
+                        plane.copy(
+                            point = displayPoint(plane.point),
+                            start = displayPoint(plane.start),
+                            end = displayPoint(plane.end),
+                        ),
+                    )
                 }
             }
 
