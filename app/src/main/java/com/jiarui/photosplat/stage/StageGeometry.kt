@@ -14,8 +14,8 @@ import kotlinx.coroutines.delay
  * 具体数学运算在 [StageMathUtils]，像素单位换算在 [pxToMeters]。
  */
 
-/** 目标尺寸：非场景类模型统一归一化到这个大小（米）。 */
-internal const val TARGET_SIZE = 1.0f
+/** 目标尺寸：非场景类模型统一归一化到这个大小（米）。根据比赛反馈调大，扔到空间里更有视觉冲击。 */
+internal const val TARGET_SIZE = 1.8f
 
 /** 目标距离：模型近面到用户之间的距离（米）。 */
 internal const val TARGET_DISTANCE = 1.0f

@@ -31,13 +31,13 @@ internal fun StagePanel(
     handHint: String,
     status: String,
     canCut: Boolean,
-    canSendToEdit: Boolean = false,
-    onSendToEdit: () -> Unit = {},
+    canAiEdit: Boolean = false,
+    onAiEdit: () -> Unit = {},
+    canSave: Boolean = false,
+    onSave: () -> Unit = {},
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
-    onReset: () -> Unit,
     onCut: () -> Unit,
-    onRecenter: () -> Unit,
     onExit: () -> Unit,
     onShowDirectly: () -> Unit,
     onPanelDrag: (dxMeters: Float, dyMeters: Float) -> Unit,
@@ -91,21 +91,26 @@ internal fun StagePanel(
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(onClick = onZoomOut) { Text("缩小", fontSize = 20.sp) }
                     Button(onClick = onZoomIn) { Text("放大", fontSize = 20.sp) }
-                    Button(onClick = onReset) { Text("复位", fontSize = 20.sp) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (canCut) {
                         Button(onClick = onCut) { Text("切割", fontSize = 20.sp) }
                     }
-                    if (canSendToEdit) {
-                        Button(onClick = onSendToEdit) { Text("去 AI 改图", fontSize = 20.sp) }
-                    }
-                    Button(onClick = onRecenter) { Text("重新定位", fontSize = 20.sp) }
                     Button(onClick = onExit) { Text("退出", fontSize = 20.sp) }
+                }
+                if (canAiEdit || canSave) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (canAiEdit) {
+                            Button(onClick = onAiEdit) { Text("AI 改图", fontSize = 20.sp) }
+                        }
+                        if (canSave) {
+                            Button(onClick = onSave) { Text("保存", fontSize = 20.sp) }
+                        }
+                    }
                 }
             }
             Text(
-                "模型可拖动/双手缩放，不可旋转 · 拖动手柄移动面板",
+                "模型自动面向你 · 可拖动/双手缩放 · 拖动手柄移动面板",
                 fontSize = 18.sp,
                 color = Color(0x99FFFFFF),
             )

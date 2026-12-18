@@ -12,7 +12,7 @@ import kotlin.math.abs
 
 private const val TAG = "PhotoSplat"
 
-internal enum class CutPhase { IDLE, DRAWING, PREVIEW }
+internal enum class CutPhase { WAIT_RELEASE, IDLE, DRAWING, PREVIEW }
 
 /**
  * 两点定出来的切割平面，所有向量都在 **Stage 内容空间**（root 局部空间）。
@@ -80,6 +80,10 @@ internal class CutGestureController(
     /** P0 的世界 z：拖动时 P1 固定同一 z，只改 x/y。 */
     private var drawZ: Float? = null
     private var releaseFrames = 0
+    /** 起笔闸门：进入切割模式/重新画线后必须先确认手指松开，才允许第一次捏合锁 P0。 */
+    private var armed = false
+    /** 连续检测到 pinchValue 低于松手阈值的帧数。 */
+    private var waitReleaseFrames = 0
     private var lastTickLog = 0L
     private var lastP1Log = 0L
     private var lastLoggedP1: Vector3? = null
@@ -89,6 +93,7 @@ internal class CutGestureController(
     fun begin() {
         active = true
         resetInternal()
+        enterWaitRelease()
         host.onCutStatus("按住模型上一点，拖到另一点后松手")
         Log.i(TAG, "cut arm begin")
     }
@@ -106,11 +111,20 @@ internal class CutGestureController(
         host.onCutStatus("已取消，请重新按住拖动")
     }
 
-    /** 重新画线：清掉当前线和光球，留在切割模式里重新按捏拖动。 */
+    /** 重新画线：清掉当前线和光球，留在切割模式里等手指松开后再重新按捏拖动。 */
     fun redraw() {
         Log.i(TAG, "cut cancel reason=redraw")
         resetInternal()
+        enterWaitRelease()
         host.onCutStatus("按住模型上一点，拖到另一点后松手")
+    }
+
+    /** 进入等待松手状态：点按钮的那一下手指可能还捏着，必须先松开才允许起笔，防误触。 */
+    private fun enterWaitRelease() {
+        armed = false
+        waitReleaseFrames = 0
+        phase = CutPhase.WAIT_RELEASE
+        Log.i(TAG, "cut wait release")
     }
 
     private fun resetInternal() {
@@ -123,6 +137,8 @@ internal class CutGestureController(
         drawZ = null
         plane = null
         phase = CutPhase.IDLE
+        armed = false
+        waitReleaseFrames = 0
         releaseFrames = 0
         lastLoggedP1 = null
         host.onCutMark(null)
@@ -147,6 +163,25 @@ internal class CutGestureController(
         val root = host.stageRoot ?: return
         val data = runCatching { hands.latestData }.getOrNull()
         val now = System.currentTimeMillis()
+
+        // 防误触闸门：刚点「切割」/「重新画线」时手指往往还捏着，此时不能把这一下直接当成 P0。
+        // 必须先检测到 pinchValue 低于松手阈值、连续 2~3 帧，才 armed 进入正常起笔。
+        if (!armed) {
+            val pinches = listOfNotNull(data?.rightPinch, data?.leftPinch).filter { it.isReady }
+            val released = pinches.isNotEmpty() && pinches.all { it.pinchValue < RELEASE_PINCH_VALUE }
+            if (released) {
+                waitReleaseFrames++
+                if (waitReleaseFrames >= WAIT_RELEASE_FRAMES) {
+                    armed = true
+                    phase = CutPhase.IDLE
+                    Log.i(TAG, "cut armed pinchMin=${"%.3f".format(pinches.minOf { it.pinchValue })}")
+                    host.onCutStatus("按住模型上一点，拖到另一点后松手")
+                }
+            } else {
+                waitReleaseFrames = 0
+            }
+            if (!armed) return
+        }
 
         if (dragging) {
             // ---- 拖动中：只认起笔那只手，另一只手不参与 ----
@@ -230,20 +265,35 @@ internal class CutGestureController(
             host.onCutStatus(reject)
             return
         }
-        // 起笔这一帧冻结画线平面（之后视线/头部微动也不再改变平面，P0/P1 深度保持一致）
-        val n = host.gazeStage.normalize()
-        val c = host.modelBoundsCenter
-        val h = host.modelBoundsHalfExtent
-        val extent = abs(n.x) * h.x + abs(n.y) * h.y + abs(n.z) * h.z
-        drawNormal = n
-        drawPlaneOrigin = c - n * extent
-        val flatHit = drawPlanePoint(hand)
-        val nearModel = intersect(hand.origin, hand.dir) != null ||
-            distancePointToBox(hand.pinch) < NEAR_BOX_METERS
-        val nearHit = if (nearModel) flatHit ?: nearestOnBox(hand.pinch) else null
+        // 起笔点必须真正落在模型上：优先取手部射线与模型包围盒的实际交点。
+        // 不能再用「垂直视线的近面平面」投影作 P0 —— 视线一倾斜，那个平面会漂到
+        // 模型前方（实测 z=-0.672 vs 模型近面 -0.909），线就画在人和模型中间了。
+        // 射线打空、但捏合点离模型很近时，用捏合点夹到盒面上的最近点兜底。
+        // 射线精确命中盒 → 直接用命中点；射线只是“指着附近”没打中盒时，
+        // 只要射线到盒距离 < 0.5m 或捏合点离盒 < 0.5m，也立刻锁 P0（取夹到盒面上的最近点）。
+        // 否则手在胸前稍偏一点就要等射线恰好穿过盒，体感是“捏了没反应、第一点延迟”。
+        val boxHit = intersect(hand.origin, hand.dir)
+        val rayClosest = closestPointOnRayToBox(hand.origin, hand.dir)
+        val rayNear = distancePointToBox(rayClosest) < NEAR_BOX_METERS
+        val pinchNear = distancePointToBox(hand.pinch) < NEAR_BOX_METERS
+        val nearHit = when {
+            boxHit != null -> boxHit
+            rayNear -> nearestOnBox(rayClosest)
+            pinchNear -> nearestOnBox(hand.pinch)
+            else -> null
+        }
         if (nearHit == null) {
+            Log.i(
+                TAG,
+                "cut P0 miss pinch=(${fmt(hand.pinch)}) pinchDist=${"%.3f".format(distancePointToBox(hand.pinch))} rayDist=${"%.3f".format(distancePointToBox(rayClosest))}",
+            )
             host.onCutStatus("把手挪到模型附近再捏")
             return
+        }
+        val hitSrc = when {
+            boxHit != null -> "ray-hit"
+            rayNear -> "ray-near"
+            else -> "pinch-near"
         }
         // 画线平面直接锚定在 P0 上：之后 P1 只沿屏幕 x/y 动，前后深度（沿视线轴）永远和 P0 一致
         drawPlaneOrigin = nearHit
@@ -259,7 +309,7 @@ internal class CutGestureController(
         host.onCutMark(nearHit)
         host.onCutMark2(nearHit)
         host.onCutStatus("按住拖动到终点，松手生成切割线")
-        Log.i(TAG, "cut P0=(${fmt(nearHit)}) side=$side gap=${"%.3f".format(hand.gap)}")
+        Log.i(TAG, "cut P0=(${fmt(nearHit)}) side=$side gap=${"%.3f".format(hand.gap)} src=$hitSrc")
     }
 
     // ------------------------------------------------------------------ 内部
@@ -311,6 +361,31 @@ internal class CutGestureController(
         host.onCutPlane(p)
         host.onCutStatus("直线已生成 · 选择保留哪一侧")
         Log.i(TAG, "cut plane P0=(${fmt(a)}) P1=(${fmt(b)}) dir=(${fmt(p.dir)}) normal=(${fmt(p.normal)})")
+    }
+
+    /**
+     * 射线上离模型包围盒最近的点：到凸集的距离沿直线是凸函数，三分法求极小即可。
+     * 用于射线没精确穿过盒、但指着模型附近时，把 P0 落到盒面最近点上。
+     */
+    private fun closestPointOnRayToBox(origin: Vector3, dir: Vector3): Vector3 {
+        val c = host.modelBoundsCenter
+        val h = host.modelBoundsHalfExtent
+        val reach = kotlin.math.sqrt(h.x * h.x + h.y * h.y + h.z * h.z)
+        val tCenter = Vector3.dot(c - origin, dir)
+        var lo = maxOf(0f, tCenter - reach)
+        var hi = maxOf(0f, tCenter + reach)
+        if (hi <= lo) return origin + dir * lo
+        repeat(24) {
+            val third = (hi - lo) / 3f
+            val m1 = lo + third
+            val m2 = hi - third
+            if (distancePointToBox(origin + dir * m1) < distancePointToBox(origin + dir * m2)) {
+                hi = m2
+            } else {
+                lo = m1
+            }
+        }
+        return origin + dir * ((lo + hi) * 0.5f)
     }
 
     private fun intersect(origin: Vector3, dir: Vector3): Vector3? {
@@ -467,6 +542,12 @@ internal class CutGestureController(
 
         /** 松开连续这么多帧确认松手（≈80ms）。 */
         const val RELEASE_FRAMES = 5
+
+        /** 起笔防误触：pinchValue 低于此值视为「手指已松开」。 */
+        const val RELEASE_PINCH_VALUE = 0.25f
+
+        /** 起笔防误触：连续这么多帧检测到已松开，才允许起笔（≈3 帧）。 */
+        const val WAIT_RELEASE_FRAMES = 3
 
         /** 起笔时手到模型包围盒的最大距离（米）。 */
         const val NEAR_BOX_METERS = 0.5f

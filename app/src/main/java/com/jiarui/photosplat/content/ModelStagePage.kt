@@ -25,6 +25,7 @@ import com.jiarui.photosplat.data.AppAnchor
 import com.jiarui.photosplat.data.CutPublish
 import com.jiarui.photosplat.data.CutSession
 import com.jiarui.photosplat.data.EyeGazeProvider
+import com.jiarui.photosplat.data.ImageCrop
 import com.jiarui.photosplat.data.ModelSelection
 import com.jiarui.photosplat.data.SharedHandTracking
 import com.jiarui.photosplat.data.SharpClient
@@ -33,6 +34,7 @@ import com.jiarui.photosplat.data.SplatCatalog
 import com.jiarui.photosplat.data.SplatBounds
 import com.jiarui.photosplat.data.SplatFilter
 import com.jiarui.photosplat.data.SplatModel
+import com.jiarui.photosplat.data.UploadSession
 import com.jiarui.photosplat.platform.exitToSharedSpace
 import com.jiarui.photosplat.platform.isEmulatorDevice
 import com.jiarui.photosplat.stage.CutConfirmPanel
@@ -183,6 +185,8 @@ private fun ModelStage(model: SplatModel) {
     var handHint by remember(model.id) {
         mutableStateOf(PICKUP_HINT_DEFAULT)
     }
+    // 刚生成的草稿在面板上有「保存」；保存后隐藏，从「我的作品」打开的本就不是草稿
+    var savedToWorkbench by remember(model.id) { mutableStateOf(false) }
 
     // ---- 空间切割（两点式）----
     var cutMode by remember(model.id) { mutableStateOf(false) }
@@ -225,6 +229,7 @@ private fun ModelStage(model: SplatModel) {
         val node = entity ?: return
         val transform = node.components[TransformComponent::class.java] ?: return
         val s = placement.scale * zoom
+        // 模型朝向固定用锚点 yaw（用户要求：模型不要自动面朝人）。
         val baseQ = EulerAngles(0f, yaw, 0f).toQuat()
         val forward = baseQ.rotateVector(Vector3(0f, 0f, -1f))
 
@@ -269,7 +274,7 @@ private fun ModelStage(model: SplatModel) {
             )
         )
 
-        // 面板的位置/朝向由 StageLayout 统一计算（距离/下沉量集中在那里）。
+        // 面板位置/朝向由 StageLayout 统一计算（锚点 yaw + 拖动偏移），保持固定朝向。
         // 注意：面板底部不能压到 PICO 系统底栏，否则点击会被当成 home 手势。
         StageLayout.applyPanelTransform(eye, yaw, panelDragX, panelDragY) { position, rotation ->
             panelEntity?.components[TransformComponent::class.java]?.apply {
@@ -322,6 +327,12 @@ private fun ModelStage(model: SplatModel) {
         if (!model.fromStorage) return null
         val name = File(model.assetPath).nameWithoutExtension
         return name.removeSuffix("_cut").takeIf { it.isNotBlank() }
+    }
+
+    /** 当前模型是否还是「刚生成、未保存」的草稿（有 .draft 标记）。 */
+    fun isDraft(): Boolean {
+        val jobId = cutJobId() ?: return false
+        return File(context.filesDir, "models/$jobId.draft").isFile
     }
 
     /** 视线方向（Stage 空间）。眼动优先，未授权/不支持时用头显朝向兜底。 */
@@ -591,6 +602,72 @@ private fun ModelStage(model: SplatModel) {
         }
     }
 
+    /**
+     * 把当前模型正式保存到工作台：清掉 .draft 标记，使其进入「我的作品」。
+     * 缩略图（生成时的原图）已在生成阶段落盘到 models/<id>.jpg。
+     */
+    fun saveToWorkbench() {
+        val path = model.assetPath
+        SplatCatalog.saveToWorkbench(context, path)
+        savedToWorkbench = true
+        status = "已保存到工作台，可在「我的作品」再次打开"
+        Toast.makeText(context, "已保存到工作台", Toast.LENGTH_SHORT).show()
+        Log.i(TAG, "save to workbench: $path")
+    }
+
+    /**
+     * 从看模型界面把该模型对应的图片送回「生成」窗口做 AI 改图。
+     * 切割过的模型用切割预览图，否则用生成时保存的原图缩略图。
+     */
+    fun sendToAiEdit() {
+        val jobId = cutJobId()
+        val imagePath = if (showingCut && jobId != null) {
+            CutSession.previewFile?.takeIf { File(it).isFile }
+                ?: File(context.filesDir, "cuts/$jobId.png").takeIf { it.isFile }?.absolutePath
+        } else {
+            model.thumbFile?.takeIf { File(it).isFile }
+        }
+        Log.i(TAG, "sendToAiEdit showingCut=$showingCut jobId=$jobId thumb=${model.thumbFile} imagePath=$imagePath")
+        if (imagePath == null) {
+            Toast.makeText(context, "没有可用的改图底图", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 直接把图片写进 UploadSession，保证生成窗口一开就有原图，不依赖跨窗口 effect 时序。
+        // 切割预览图带大片黑边，先裁掉让内容填满。
+        val directBmp = runCatching { BitmapFactory.decodeFile(imagePath) }.getOrNull()
+        if (directBmp != null) {
+            val cropped = ImageCrop.cropDarkBorders(directBmp)
+            UploadSession.set(cropped, File(imagePath).name)
+            Log.i(TAG, "sendToAiEdit direct UploadSession set ${cropped.width}x${cropped.height} (from ${directBmp.width}x${directBmp.height})")
+        } else {
+            Log.i(TAG, "sendToAiEdit direct decode FAILED, fall back to CutPublish")
+        }
+        CutPublish.publish(imagePath)
+        ModelSelection.stageOpen = false
+        val exitSession = ModelSelection.sessionId
+        scope.launch {
+            restoreOtherWindows(navigator)
+            runCatching {
+                navigator.openWindowContainer(SplatCatalog.UPLOAD_CONTAINER_ID, "upload", null)
+            }
+            if (SpaceMode.browserOpen) {
+                runCatching { navigator.closeStage() }
+                delay(400)
+                if (ModelSelection.sessionId == exitSession && !ModelSelection.stageOpen) {
+                    runCatching {
+                        navigator.openStage(
+                            SplatCatalog.AMBIENT_STAGE_ID,
+                            com.pico.spatial.ui.platform.containers.StageStyle.Mixed,
+                        )
+                    }
+                    SpaceMode.enter()
+                }
+            } else {
+                navigator.exitToSharedSpace(context)
+            }
+        }
+    }
+
     /** 撤销服务端所有裁切，并把本地原始模型重新加载回来。 */
     fun undoCut() {
         if (cutBusy) return
@@ -807,9 +884,10 @@ private fun ModelStage(model: SplatModel) {
                     handHint = handHint,
                     status = status,
                     canCut = model.fromStorage,
-                    canSendToEdit = model.fromStorage && showingCut &&
-                        CutSession.jobId == cutJobId() && CutSession.previewFile != null,
-                    onSendToEdit = { sendCutToEdit() },
+                    canAiEdit = model.fromStorage && !cutMode && (model.thumbFile != null || showingCut),
+                    onAiEdit = { sendToAiEdit() },
+                    canSave = model.fromStorage && !savedToWorkbench && isDraft(),
+                    onSave = { saveToWorkbench() },
                     onZoomIn = {
                         zoom = (zoom * 1.25f).coerceAtMost(2.5f)
                         applyTransform()
@@ -818,41 +896,8 @@ private fun ModelStage(model: SplatModel) {
                         zoom = (zoom / 1.25f).coerceAtLeast(0.2f)
                         applyTransform()
                     },
-                    onReset = {
-                        zoom = 1f
-                        userOffset = Vector3.ZERO
-                        userRotation = Quat.identity()
-                        panelDragX = 0f
-                        panelDragY = 0f
-                        panelTargetX = 0f
-                        panelTargetY = 0f
-                        applyTransform()
-                    },
                     // 空间切割：不再跳去「生成」窗口的 2D 画布，直接在当前空间里两点定面
                     onCut = { enterCutMode() },
-                    onRecenter = {
-                        scope.launch {
-                            val pose = awaitHeadPose {
-                                val p = hmd.latestData.hmdPose
-                                if (p.position != Vector3.ZERO) {
-                                    HeadPose(p.position, p.rotation)
-                                } else {
-                                    null
-                                }
-                            } ?: return@launch
-                            eye = Vector3(pose.position.x, pose.position.y - 0.3f, pose.position.z)
-                            yaw = pose.rotation.toEulerAngles().yaw
-                            zoom = 1f
-                            userOffset = Vector3.ZERO
-                            userRotation = Quat.identity()
-                            panelDragX = 0f
-                            panelDragY = 0f
-                            panelTargetX = 0f
-                            panelTargetY = 0f
-                            applyTransform()
-                            Log.i(TAG, "recenter eye=$eye yaw=$yaw")
-                        }
-                    },
                     onExit = {
                         ModelSelection.stageOpen = false
                         val exitSession = ModelSelection.sessionId

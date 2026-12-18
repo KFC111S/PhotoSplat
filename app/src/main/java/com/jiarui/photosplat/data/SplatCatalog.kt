@@ -92,6 +92,7 @@ object SplatCatalog {
             // 附属文件：删不掉也不影响主流程
             listOf(
                 File(modelsDir, "$base.jpg"),
+                File(modelsDir, "$base.draft"),
                 File(modelsDir, "${base}_cut.ply"),
                 File(modelsDir, "${base}_clean.ply"),
                 File(modelsDir, "${base}_cut_clean.ply"),
@@ -108,6 +109,16 @@ object SplatCatalog {
             android.util.Log.w("PhotoSplat", "delete model ${model.id} failed", it)
         }.getOrDefault(false)
     }
+    /**
+     * 把刚生成的草稿模型正式保存到工作台：清掉 .draft 标记，
+     * 让它出现在「我的作品」里。模型主文件与 .jpg 缩略图生成时已落盘。
+     * @param assetPath 本地模型文件路径
+     */
+    fun saveToWorkbench(context: Context, assetPath: String) {
+        val base = File(assetPath).nameWithoutExtension.removeSuffix("_cut")
+        File(context.filesDir, "models/$base.draft").delete()
+    }
+
     /** 扫描本地已生成的高斯模型（filesDir/models），按时间倒序。 */
     fun generatedModels(context: Context): List<SplatModel> {
         val dir = File(context.filesDir, "models")
@@ -118,6 +129,8 @@ object SplatCatalog {
                 // 都不是"用户的作品"，不能各占一张卡片
                 !base.endsWith("_cut") &&
                 !base.endsWith("_clean") &&
+                // 刚生成、还没点「保存」的模型是草稿，不进工作台列表
+                !File(dir, "$base.draft").isFile &&
                 (file.extension.equals("ply", true) || file.extension.equals("spz", true))
         } ?: return emptyList()
 

@@ -57,6 +57,7 @@ import com.jiarui.photosplat.data.BubbleController
 import com.jiarui.photosplat.data.CutPublish
 import com.jiarui.photosplat.data.CutRequest
 import com.jiarui.photosplat.data.CutSession
+import com.jiarui.photosplat.data.ImageCrop
 import com.jiarui.photosplat.data.ImageToImageRepository
 import com.jiarui.photosplat.data.ModelSelection
 import com.jiarui.photosplat.data.SharpClient
@@ -249,19 +250,26 @@ fun UploadPage() {
         }
     }
 
-    // Stage 里切完点「去 AI 改图」：切割结果替换原图，清掉右侧切割结果/AI 改图卡片
-    LaunchedEffect(CutPublish.pendingFile) {
+    // Stage 里点「AI 改图」/「去 AI 改图」：把图片设为原图，清掉右侧旧结果。
+    // 用 revision 当 key：同一张图重复发布、或与 consume 置空的竞态都能可靠触发。
+    LaunchedEffect(CutPublish.revision) {
         val path = CutPublish.consume() ?: return@LaunchedEffect
+        Log.i(TAG, "CutPublish consume path=$path")
         val bmp = withContext(Dispatchers.IO) {
             runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
         }
         if (bmp == null) {
+            Log.i(TAG, "CutPublish decode FAILED path=$path")
             status = "切割结果图读取失败"
             return@LaunchedEffect
         }
-        UploadSession.set(bmp, File(path).name)
+        // 切割预览带大片黑边，裁掉让内容填满生成窗口
+        val cropped = ImageCrop.cropDarkBorders(bmp)
+        Log.i(TAG, "CutPublish bmp=${cropped.width}x${cropped.height} (from ${bmp.width}x${bmp.height}) -> set as preview")
+        UploadSession.set(cropped, File(path).name)
         CutSession.clear()
         editedBitmap = null
+        editBusy = false
         cutMode = false
         cutBusy = false
         cutBitmap = null
@@ -322,6 +330,7 @@ fun UploadPage() {
 
     fun startFrom(bitmap: Bitmap, source: String) {
         if (busy) return
+        Log.i(TAG, "startFrom called source=$source size=${bitmap.width}x${bitmap.height}")
         busy = true
         scope.launch {
             status = "上传中…"
@@ -392,6 +401,8 @@ fun UploadPage() {
             // 保存原图作为画廊缩略图，方便之后从「我的作品」再次打开
             withContext(Dispatchers.IO) {
                 runCatching { File(dir, "$id.jpg").writeBytes(jpeg) }
+                // 刚生成的是草稿：不进「我的作品」，等看模型时点「保存」再清除标记
+                runCatching { File(dir, "$id.draft").writeText("draft") }
             }
 
             genProgress = 1f
@@ -537,29 +548,34 @@ fun UploadPage() {
             return
         }
         if (preview == null) UploadSession.set(sourceBitmap, "models/ai.jpg")
+        // 进入新一轮 AI 生图：左边保留当前底图，右边/切割结果等上一次的记录全部清掉，
+        // 避免新结果回来前还挂着上一张图。
+        editedBitmap = null
+        cutBitmap = null
+        cutMode = false
+        cutStatus = ""
+        cutTitle = ""
+        CutSession.clear()
         editBusy = true
         editStartedAt = System.currentTimeMillis()
         editSeconds = 0
+        Log.i(TAG, "styling start source=${if (usingCut) "cut" else "base"} size=${sourceBitmap.width}x${sourceBitmap.height} promptLen=${text.length}")
         scope.launch {
             status = "云端 AI 改图中…（最多 3 分钟）"
-            var cloudError: String? = null
             val styled = runCatching {
-                ImageToImageRepository.generateStyle(sourceBitmap, text, removeBg = usingCut) { e ->
-                    cloudError = e.message ?: "云端改图失败"
-                }
+                ImageToImageRepository.generateStyle(sourceBitmap, text, removeBg = usingCut)
             }.getOrElse {
-                status = "改图失败：${it.message ?: "请检查网络或服务端"}"
+                val reason = it.message ?: "请检查网络或服务端"
+                Log.i(TAG, "img2img failed reason=$reason")
+                status = "AI 改图失败：$reason"
                 editBusy = false
                 return@launch
             }
+            Log.i(TAG, "styled bitmap ready size=${styled.width}x${styled.height}")
             editedBitmap = styled
             // AI 生图只出图，不自动重建；原图保持不动，结果单独放在「AI 改图」里。
             // 「生成 3D」会优先使用 editedBitmap。
-            status = if (cloudError != null) {
-                "云端改图失败，已用本地滤镜兜底；可点「生成 3D」重建"
-            } else {
-                "AI 生图完成，可点「生成 3D」重建"
-            }
+            status = "AI 生图完成，可点「生成 3D」重建"
             CutSession.clear()
             cutMode = false
             cutBitmap = null
@@ -610,7 +626,7 @@ fun UploadPage() {
                     cutStatus = ""
                 },
             )
-        } else if (preview != null || cutPreview != null || editedBitmap != null) {
+        } else if (preview != null || cutPreview != null || editedBitmap != null || editBusy) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -630,34 +646,58 @@ fun UploadPage() {
                         )
                     }
                 }
-                cutPreview?.let { bmp ->
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text("切割结果 · AI 改图素材", fontSize = 18.sp, color = Color(0xFF8CE0A0))
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "切割结果",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.widthIn(max = 180.dp).aspectRatio(1f),
-                        )
+                // 生图过程中不显示任何结果图（含切割结果），避免看起来像结果没出来就放上去了
+                if (!editBusy) {
+                    cutPreview?.let { bmp ->
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text("切割结果 · AI 改图素材", fontSize = 18.sp, color = Color(0xFF8CE0A0))
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "切割结果",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.widthIn(max = 180.dp).aspectRatio(1f),
+                            )
+                        }
                     }
                 }
-                editedBitmap?.let { bmp ->
+                if (editBusy) {
+                    // 黑框占位 + 进行中提示，等真正的改图结果回来再放图片
                     Column(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text("AI 改图 · 新场景", fontSize = 18.sp, color = Color(0xFFFFC46B))
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "AI 改图",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.widthIn(max = 180.dp).aspectRatio(1f),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .widthIn(max = 180.dp)
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF000000)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("AI 正在生图中…", fontSize = 14.sp, color = Color(0xFFB0B0B8))
+                        }
+                    }
+                } else {
+                    editedBitmap?.let { bmp ->
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text("AI 改图 · 新场景", fontSize = 18.sp, color = Color(0xFFFFC46B))
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "AI 改图",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.widthIn(max = 180.dp).aspectRatio(1f),
+                            )
+                        }
                     }
                 }
             }
@@ -688,14 +728,6 @@ fun UploadPage() {
                     .background(Color(0xFF26262C), RoundedCornerShape(12.dp))
                     .padding(horizontal = 16.dp, vertical = 12.dp),
             )
-            if (!cutMode) {
-                Button(
-                    onClick = { editJobId?.let { openModelCut(it) } },
-                    enabled = editJobId != null && !cutBusy && !editBusy,
-                ) {
-                    Text("切割", fontSize = 20.sp)
-                }
-            }
             Button(onClick = { startEdit() }, enabled = !editBusy && !busy) {
                 Text(if (editBusy) "生图中…" else "AI 生图", fontSize = 20.sp)
             }
