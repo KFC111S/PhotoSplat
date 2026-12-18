@@ -11,7 +11,7 @@ val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
-val apiBaseUrl = localProps.getProperty("photosplat.baseUrl") ?: "http://192.168.5.61:8765"
+val apiBaseUrl = localProps.getProperty("photosplat.baseUrl") ?: "http://118.31.126.209:8765"
 
 android {
     namespace = "com.jiarui.photosplat"
