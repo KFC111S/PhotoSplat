@@ -56,6 +56,7 @@ import com.jiarui.photosplat.stage.isScene
 import com.jiarui.photosplat.stage.offsetFor
 import com.jiarui.photosplat.stage.pxToMeters
 import com.jiarui.photosplat.stage.scaleFor
+import com.jiarui.photosplat.stage.scaleForGenerated
 import com.pico.spatial.core.container.SpatialViewContent
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.DrawOrderGroup
@@ -1119,7 +1120,9 @@ private fun ModelStage(model: SplatModel) {
                 val isFlat = flatness < 0.25f && size.x > 0f && size.y > 0f
                 splat.enablePerformanceMode = isFlat
                 Log.i(TAG, "$model.id flatness=$flatness isFlat=$isFlat perfMode=$isFlat size=$size")
-                val scale = scaleFor(size)
+                // generated 模型：不管 isScene 与否，最大边统一归一化到 REVEAL_MODEL_MAX_SIZE（2.0m）
+                val isGeneratedModel = model.id == "generated" || model.id.startsWith("gen:")
+                val scale = if (isGeneratedModel) scaleForGenerated(size) else scaleFor(size)
                 val scene = isScene(size)
 
                 // 可交互：碰撞盒挂在可视中心上，作为模型的子实体。
