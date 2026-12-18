@@ -5,15 +5,11 @@ import android.util.Log
 import com.pico.spatial.core.ecs.Entity
 import com.pico.spatial.core.ecs.ModelComponent
 import com.pico.spatial.core.ecs.ModelEntity
-import com.pico.spatial.core.ecs.TransformComponent
-import com.pico.spatial.core.ecs.resource.MaterialCullingMode
 import com.pico.spatial.core.ecs.resource.MeshInstancesResource
 import com.pico.spatial.core.ecs.resource.MeshResource
-import com.pico.spatial.core.ecs.resource.TextureResource
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
-import com.pico.spatial.core.math.Transform
 import com.pico.spatial.core.math.Vector3
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -31,7 +27,7 @@ internal class PhotoDot(
     var resIndex: Int = -1,
 )
 
-/** 拾取用的照片卡片 + 粒子资源。实体由调用方 addEntity，销毁也由调用方负责。 */
+/** 拾取用的照片气泡 + 粒子资源。实体由调用方 addEntity，销毁也由调用方负责。 */
 internal class PickupAssets(
     val card: Entity,
     val cardBack: Entity,
@@ -44,11 +40,12 @@ internal class PickupAssets(
     val cardRight: Vector3,
     val cardUp: Vector3,
     val cardNormal: Vector3,
+    val bubble: PickupBubbleVisual? = null,
 )
 
 /**
- * 按照片缩略图生成卡片和 ~400 个取色像素点。
- * 卡片正面是照片，背面垫一块白色底板；粒子按 27 个颜色桶做实例化渲染。
+ * 按照片缩略图生成拾取气泡（半透明球壳 + 内芯照片圆盘）和 ~400 个取色像素点。
+ * 气泡视觉由 [PickupBubbleVisual] 独立创建；card 为内芯照片实体，cardBack 为球壳实体。
  */
 internal fun createPickupAssets(
     thumb: Bitmap,
@@ -56,42 +53,18 @@ internal fun createPickupAssets(
     yaw: Float,
 ): PickupAssets {
     val aspect = thumb.width.toFloat() / maxOf(1, thumb.height)
-    val cardH = 0.30f
-    val cardW = (cardH * aspect).coerceIn(0.12f, 0.52f)
-    val cardQ = EulerAngles(0f, yaw, 0f).toQuat()
-    val right = cardQ.rotateVector(Vector3(1f, 0f, 0f))
-    val up = cardQ.rotateVector(Vector3(0f, 1f, 0f))
-    val normal = cardQ.rotateVector(Vector3(0f, 0f, 1f))
+    val bubble = PickupBubbleVisual.create(thumb, cardPos, yaw)
+    val card = bubble.photo
+    val cardBack = bubble.shell
+    val right = bubble.right
+    val up = bubble.up
+    val normal = bubble.normal
 
-    val texture = TextureResource.create(thumb)
-    val material = UnlitMaterial.create().apply {
-        setBaseColorTexture(texture)
-        // 照片卡片可能从两面看，关闭背面剔除
-        setCullingMode(MaterialCullingMode.NONE)
-    }
-    val card = ModelEntity(MeshResource.createPlane(cardW, cardH), material)
-    card.components[TransformComponent::class.java]?.apply {
-        setPosition(cardPos)
-        setQuaternion(cardQ)
-    }
-
-    val backMat = UnlitMaterial.create().apply {
-        setBaseColor(Color4(0.92f, 0.92f, 0.95f, 1f))
-    }
-    val cardBack = ModelEntity(
-        MeshResource.createPlane(cardW + 0.03f, cardH + 0.03f),
-        backMat,
-    )
-    cardBack.components[TransformComponent::class.java]?.apply {
-        setPosition(Vector3(cardPos.x, cardPos.y, cardPos.z - 0.005f))
-        setQuaternion(cardQ)
-    }
-
-    // 照片按网格采样成 ~240 个像素点，按 8 个颜色桶实例化渲染
-    val rows = sqrt(240f / aspect).roundToInt().coerceIn(10, 22)
-    val cols = (rows * aspect).roundToInt().coerceIn(10, 32)
-    val halfW = cardW * 0.5f
-    val halfH = cardH * 0.5f
+    // 照片按网格采样成像素点，按 8 个颜色桶实例化渲染；只取内芯照片圆盘范围内
+    val radius = PICKUP_BUBBLE_PHOTO_RADIUS
+    val discRadius = radius * 0.94f
+    val rows = sqrt(240f / aspect).roundToInt().coerceIn(10, 26)
+    val cols = (rows * aspect).roundToInt().coerceIn(10, 36)
     val sums = FloatArray(8 * 3)
     val counts = IntArray(8)
     val dots = ArrayList<PhotoDot>(rows * cols)
@@ -99,6 +72,9 @@ internal fun createPickupAssets(
         for (col in 0 until cols) {
             val u = (col + 0.5f) / cols
             val v = (row + 0.5f) / rows
+            val lx = (u - 0.5f) * 2f * radius
+            val ly = (0.5f - v) * 2f * radius
+            if (lx * lx + ly * ly > discRadius * discRadius) continue
             val px = (u * (thumb.width - 1)).toInt()
             val py = (v * (thumb.height - 1)).toInt()
             val c = thumb.getPixel(px, py)
@@ -113,12 +89,12 @@ internal fun createPickupAssets(
             sums[bucket * 3 + 1] += gf
             sums[bucket * 3 + 2] += bf
             counts[bucket]++
-            val lx = (u - 0.5f) * 2f
-            val ly = (0.5f - v) * 2f
+            // 粒子起点贴在球面帽前表面上（与内芯照片网格同形）
+            val lz = pickupPhotoSurfaceZ(lx, ly)
             val start = Vector3(
-                cardPos.x + right.x * lx * halfW + up.x * ly * halfH,
-                cardPos.y + right.y * lx * halfW + up.y * ly * halfH,
-                cardPos.z + right.z * lx * halfW + up.z * ly * halfH,
+                cardPos.x + right.x * lx + up.x * ly + normal.x * lz,
+                cardPos.y + right.y * lx + up.y * ly + normal.y * lz,
+                cardPos.z + right.z * lx + up.z * ly + normal.z * lz,
             )
             dots += PhotoDot(
                 bucket = bucket,
@@ -146,7 +122,7 @@ internal fun createPickupAssets(
         val list = members.map {
             MeshInstancesResource.Instance(
                 it.id,
-                Transform(it.start, EulerAngles(0f, 0f, 0f), Vector3(1f, 1f, 1f)),
+                com.pico.spatial.core.math.Transform(it.start, EulerAngles(0f, 0f, 0f), Vector3(1f, 1f, 1f)),
             )
         }
         val res = MeshInstancesResource.create("dots$b", list)
@@ -168,18 +144,19 @@ internal fun createPickupAssets(
         resources += res
     }
 
-    Log.i(TAG, "pickup card ready ${thumb.width}x${thumb.height} dots=${dots.size}")
+    Log.i(TAG, "pickup bubble ready ${thumb.width}x${thumb.height} dots=${dots.size}")
     return PickupAssets(
         card = card,
         cardBack = cardBack,
         particles = particles,
         resources = resources,
         dots = dots,
-        cardCenter = cardPos,
-        cardHalfW = halfW,
-        cardHalfH = halfH,
+        cardCenter = bubble.center,
+        cardHalfW = bubble.halfW,
+        cardHalfH = bubble.halfH,
         cardRight = right,
         cardUp = up,
         cardNormal = normal,
+        bubble = bubble,
     )
 }

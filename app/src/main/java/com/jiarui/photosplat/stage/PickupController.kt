@@ -2,6 +2,7 @@ package com.jiarui.photosplat.stage
 
 import android.util.Log
 import com.jiarui.photosplat.data.DebugFlags
+import com.jiarui.photosplat.data.EyeGazeProvider
 import com.jiarui.photosplat.data.SfxPlayer
 import com.pico.spatial.core.ecs.Entity
 import com.pico.spatial.core.ecs.TransformComponent
@@ -14,9 +15,18 @@ import com.pico.spatial.tracking.hand.HandJoint
 import com.pico.spatial.tracking.hand.HandTrackingProvider
 import com.pico.spatial.tracking.hmd.HMDTrackingProvider
 import kotlin.math.abs
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 private const val TAG = "PhotoSplat"
+
+/** 凝视音效：进入判定延迟、滞回系数、音量淡入淡出时长（与浏览器气泡一致）。 */
+private const val GAZE_DELAY_MS = 150L
+private const val GAZE_FADE_MS = 100f
+
+/** 捏合炸开动画时长（毫秒）与最大放大倍数（与浏览器气泡一致）。 */
+private const val BURST_MS = 220f
+private const val BURST_SCALE = 2.2f
 
 /** 拾取提示的默认文案（初始状态与取消拾取时复位用）。 */
 internal const val PICKUP_HINT_DEFAULT = "捏住照片，拖出来，张开手把模型放到房间里"
@@ -29,6 +39,12 @@ internal class PickupState {
     var phase = PickupPhase.CARD
     var card: Entity? = null
     var cardBack: Entity? = null
+    var bubble: PickupBubbleVisual? = null
+    var burstStart = 0L
+    /** 气泡出现时刻：刚打开模型时手上的捏合（从画廊点进来的那一下）不能算拾取。 */
+    var attachAt = 0L
+    var sawOpenHand = false
+    var cardQuat: Quat = Quat.identity()
     var cardCenter = Vector3.ZERO
     var cardHalfW = 0.15f
     var cardHalfH = 0.10f
@@ -94,8 +110,14 @@ internal class PickupController(
     private val hands: HandTrackingProvider,
     private val hmd: HMDTrackingProvider,
     private val host: PickupHost,
+    private val eyeGaze: EyeGazeProvider? = null,
 ) {
     val state = PickupState()
+
+    // 眼动悬停音效状态（只在 CARD 阶段、气泡可见时生效）
+    private var gazeSinceMs = 0L
+    private var gazeActive = false
+    private var hoverVolume = 0f
 
     /** Stage 根实体：页面创建后写进来，控制器用它换算手部关节坐标。 */
     var root: Entity?
@@ -112,9 +134,14 @@ internal class PickupController(
     fun attachCard(assets: PickupAssets) {
         state.card = assets.card
         state.cardBack = assets.cardBack
+        state.bubble = assets.bubble
+        state.attachAt = System.currentTimeMillis()
+        state.sawOpenHand = false
         state.particleEntities = assets.particles
         state.resources = assets.resources
         state.dots = assets.dots
+        state.cardQuat = assets.card.components[TransformComponent::class.java]?.quaternion
+            ?: Quat.identity()
         state.cardCenter = assets.cardCenter
         state.cardHalfW = assets.cardHalfW
         state.cardHalfH = assets.cardHalfH
@@ -145,6 +172,17 @@ internal class PickupController(
     /** 取消拾取，回到卡片状态。 */
     fun cancelPickup() {
         state.phase = PickupPhase.CARD
+        state.burstStart = 0L
+        state.attachAt = System.currentTimeMillis()
+        state.sawOpenHand = false
+        state.bubble?.resetBurst()
+        listOfNotNull(state.card, state.cardBack).forEach { e ->
+            e.components[TransformComponent::class.java]?.apply {
+                setPosition(state.cardCenter)
+                setQuaternion(state.cardQuat)
+                setScaleVector(Vector3(1f, 1f, 1f))
+            }
+        }
         state.card?.enabled = true
         state.cardBack?.enabled = true
         state.particleEntities.forEach { it.enabled = false }
@@ -274,23 +312,24 @@ internal class PickupController(
             )
         }
 
+        if (st.phase == PickupPhase.CARD) {
+            if (st.burstStart != 0L) animateBurst(st, now) else animateBubble(st, now)
+        }
+        updateGazeHover(st, now)
+
         when (st.phase) {
             PickupPhase.CARD -> {
-                // 调试模式：自动走一遍"捏合 → 粒子 → 展开"，方便测帧率
-                if (DebugFlags.autoPickup && st.particleEntities.isNotEmpty()) {
-                    st.phase = PickupPhase.TRANSFER
-                    st.pinchStart = now
-                    st.card?.enabled = false
-                    st.cardBack?.enabled = false
-                    st.particleEntities.forEach { it.enabled = true }
-                    host.setHint("粒子飞向手心…")
-                    // 只在进入 TRANSFER 的这一帧播一次（CARD 分支不会再执行）
-                    SfxPlayer.play("particle_scatter")
+                // 已经进入炸开动画：animateBurst 负责推进并在结束时切到 TRANSFER
+                if (st.burstStart != 0L) {
+                    // 炸开期间忽略手部判定
+                } else if (DebugFlags.autoPickup && st.particleEntities.isNotEmpty()) {
+                    // 调试模式：自动走一遍"捏合 → 炸开 → 粒子 → 展开"，方便测帧率
+                    beginBurst(st, now)
                     Log.i(TAG, "auto pickup start dots=${st.dots.size}")
                 } else if (palm != null && gap >= 0f) {
                     st.lastHand = now
-                    // 必须伸手碰到照片再捏合：把手掌位置换到卡片坐标系，
-                    // 落在卡片外扩 12cm 的范围内、离卡片平面 22cm 以内才算
+                    // 必须伸手碰到气泡再捏合：把手掌位置换到气泡坐标系，
+                    // 落在气泡命中体积内（不再外扩）才算
                     val dx = palm.x - st.cardCenter.x
                     val dy = palm.y - st.cardCenter.y
                     val dz = palm.z - st.cardCenter.z
@@ -298,19 +337,18 @@ internal class PickupController(
                     val ly = dx * st.cardUp.x + dy * st.cardUp.y + dz * st.cardUp.z
                     val lz = dx * st.cardNormal.x + dy * st.cardNormal.y +
                         dz * st.cardNormal.z
-                    val onCard = abs(lx) < st.cardHalfW + 0.05f &&
-                        abs(ly) < st.cardHalfH + 0.05f &&
-                        lz > -0.08f && lz < 0.15f
-                    // 手碰到照片再捏合就触发
-                    if (gap < 0.035f && onCard) {
-                        st.phase = PickupPhase.TRANSFER
-                        st.pinchStart = now
-                        st.card?.enabled = false
-                        st.cardBack?.enabled = false
-                        st.particleEntities.forEach { it.enabled = true }
-                        host.setHint("粒子飞向手心…")
-                        // 捏合粒子化：状态切换的那一帧播一次，tick 每帧不会再进来
-                        SfxPlayer.play("particle_scatter")
+                    // 命中体积取气泡几何本身（不再外扩），法线方向用气泡半径对称判定
+                    val halfDepth = minOf(st.cardHalfW, st.cardHalfH)
+                    val onCard = abs(lx) < st.cardHalfW &&
+                        abs(ly) < st.cardHalfH &&
+                        lz > -halfDepth && lz < halfDepth
+                    if (gap > 0.05f) st.sawOpenHand = true
+                    // 刚打开模型先忽略一小段时间，且必须先看到手张开过一次，
+                    // 避免从画廊点进来的那一下捏合直接触发炸开/展开
+                    val armed = now - st.attachAt >= 400L && st.sawOpenHand
+                    // 手碰到气泡再捏合就触发：先放大淡出炸开，结束后再放粒子
+                    if (armed && gap < 0.035f && onCard) {
+                        beginBurst(st, now)
                         Log.i(
                             TAG,
                             "pickup pinch gap=$gap palm=$palm dots=${st.dots.size}",
@@ -430,8 +468,144 @@ internal class PickupController(
         }
     }
 
+    /** 捏合触发炸开：播气泡音效，220ms 内放大 3.2 倍并淡出。 */
+    private fun beginBurst(st: PickupState, now: Long) {
+        st.burstStart = now
+        SfxPlayer.play("bubble_pop")
+    }
+
+    /** 推进炸开动画；结束后隐藏气泡、点亮粒子并进入 TRANSFER。 */
+    private fun animateBurst(st: PickupState, now: Long) {
+        val p = ((now - st.burstStart) / BURST_MS).coerceIn(0f, 1f)
+        st.bubble?.setBurst(1f + BURST_SCALE * p, 1f - p)
+        listOfNotNull(st.card, st.cardBack).forEach { e ->
+            e.components[TransformComponent::class.java]?.apply {
+                setPosition(st.cardCenter)
+                setQuaternion(st.cardQuat)
+            }
+        }
+        if (p >= 1f) {
+            st.burstStart = 0L
+            st.phase = PickupPhase.TRANSFER
+            st.pinchStart = now
+            st.card?.enabled = false
+            st.cardBack?.enabled = false
+            st.particleEntities.forEach { it.enabled = true }
+            host.setHint("粒子飞向手心…")
+            SfxPlayer.play("particle_scatter")
+            Log.i(TAG, "pickup burst done dots=${st.dots.size}")
+        }
+    }
+
+    /** 气泡待机动效：呼吸缩放 + 非等比果冻摆动 + 轻微上下漂浮。 */
+    private fun animateBubble(st: PickupState, now: Long) {
+        val t = (now % 100000L) / 1000f
+        val breath = 1f + 0.028f * sin(t * 2.3f)
+        val scale = Vector3(
+            breath * (1f + 0.02f * sin(t * 3.1f)),
+            breath * (1f - 0.018f * sin(t * 3.1f + 0.7f)),
+            breath * (1f + 0.015f * sin(t * 2.7f + 1.3f)),
+        )
+        val bob = 0.006f * sin(t * 1.8f)
+        val sway = 0.0035f * sin(t * 1.3f)
+        val pos = Vector3(
+            st.cardCenter.x + st.cardUp.x * bob + st.cardRight.x * sway,
+            st.cardCenter.y + st.cardUp.y * bob + st.cardRight.y * sway,
+            st.cardCenter.z + st.cardUp.z * bob + st.cardRight.z * sway,
+        )
+        listOfNotNull(st.card, st.cardBack).forEach { e ->
+            e.components[TransformComponent::class.java]?.apply {
+                setPosition(pos)
+                setQuaternion(st.cardQuat)
+                setScaleVector(scale)
+            }
+        }
+    }
+
+    /** 眼动看到气泡时播放 hover_loop（与浏览器气泡同款音效：150ms 延迟 + 100ms 淡入淡出）。 */
+    private fun updateGazeHover(st: PickupState, now: Long) {
+        val allowed = st.phase == PickupPhase.CARD && st.card?.enabled == true && st.burstStart == 0L
+        if (!allowed) {
+            gazeSinceMs = 0L
+            if (gazeActive) gazeActive = false
+            if (hoverVolume != 0f) {
+                hoverVolume = 0f
+                SfxPlayer.setLoopVolume(0f)
+            }
+            return
+        }
+        val hit = rayHitsBubble(st)
+        if (hit) {
+            if (gazeSinceMs == 0L) gazeSinceMs = now
+            if (!gazeActive && now - gazeSinceMs >= GAZE_DELAY_MS) {
+                gazeActive = true
+                SfxPlayer.startLoop("hover_loop")
+                Log.i(TAG, "pickup bubble gaze active after ${now - gazeSinceMs}ms")
+            }
+        } else {
+            gazeSinceMs = 0L
+            if (gazeActive) {
+                gazeActive = false
+                Log.i(TAG, "pickup bubble gaze idle")
+            }
+        }
+        val target = if (gazeActive) 1f else 0f
+        val step = 16f / GAZE_FADE_MS
+        hoverVolume = if (hoverVolume < target) {
+            minOf(target, hoverVolume + step)
+        } else {
+            maxOf(target, hoverVolume - step)
+        }
+        SfxPlayer.setLoopVolume(hoverVolume)
+    }
+
+    /** 视线射线与气泡包围球求交（眼动优先，缺省用头显朝向兜底）；坐标换算到 Stage 根局部空间。 */
+    private fun rayHitsBubble(st: PickupState): Boolean {
+        val eyeRay = runCatching { eyeGaze?.gazeOrNull() }.getOrNull()
+        var origin: Vector3
+        var forward: Vector3
+        if (eyeRay != null) {
+            origin = eyeRay.origin
+            forward = eyeRay.forward
+        } else {
+            val pose = runCatching { hmd.latestData.hmdPose }.getOrNull() ?: return false
+            if (pose.position == Vector3.ZERO) return false
+            origin = pose.position
+            forward = pose.rotation.rotateVector(Vector3(0f, 0f, -1f))
+        }
+        val root = st.root
+        if (root != null) {
+            val a = runCatching { root.convertPositionFrom(origin, null) }.getOrNull()
+            val b = runCatching {
+                root.convertPositionFrom(origin + forward * 0.1f, null)
+            }.getOrNull()
+            if (a != null && b != null) {
+                val d = Vector3(b.x - a.x, b.y - a.y, b.z - a.z)
+                val len = sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+                if (len > 1e-5f) {
+                    origin = a
+                    forward = Vector3(d.x / len, d.y / len, d.z / len)
+                }
+            }
+        }
+        val cx = st.cardCenter.x - origin.x
+        val cy = st.cardCenter.y - origin.y
+        val cz = st.cardCenter.z - origin.z
+        val t = forward.x * cx + forward.y * cy + forward.z * cz
+        if (t <= 0f) return false
+        val d2 = cx * cx + cy * cy + cz * cz - t * t
+        // 与浏览器气泡一致：略大于视觉半径，悬停时再加滞回避免边缘抖动
+        val baseRadius = maxOf(st.cardHalfW, st.cardHalfH) * 1.25f
+        val radius = if (gazeActive) baseRadius * 1.15f else baseRadius
+        return d2 <= radius * radius
+    }
+
     /** 释放卡片、背板与粒子实体。 */
     fun dispose() {
+        // 退出时把悬停音量归零，避免残留循环音
+        hoverVolume = 0f
+        gazeActive = false
+        SfxPlayer.setLoopVolume(0f)
         state.card?.destroy()
         state.card = null
         state.cardBack?.destroy()

@@ -320,7 +320,7 @@ private fun ModelStage(model: SplatModel) {
             }
         }
     }
-    val controller = remember(model.id) { PickupController(hands, hmd, host) }
+    val controller = remember(model.id) { PickupController(hands, hmd, host, eyeGaze) }
 
     /** 服务端任务 id：本地文件名去掉 _cut 后缀。 */
     fun cutJobId(): String? {
@@ -463,10 +463,7 @@ private fun ModelStage(model: SplatModel) {
             status = "示例模型不支持裁切"
             return
         }
-        // 进入切割前先复原模型的位置/缩放，避免模型被拖近或放大后挡住切割面板
-        zoom = 1f
-        userOffset = Vector3.ZERO
-        userRotation = Quat.identity()
+        // 进入切割保持用户当前的模型位置/缩放比例，不再复位（避免切到一半模型突然变小/跳位）
         applyTransform()
         // 包围盒直接从 placement 推：placement 用的是 2%~98% 分位数包围盒，
         // 已经剔掉几十米外的离群点。绝不能再调 getVisualBounds（会被离群点拉爆）。
@@ -551,6 +548,10 @@ private fun ModelStage(model: SplatModel) {
                 t.setPosition(o.position)
                 t.setQuaternion(o.quaternion)
                 t.setScaleVector(o.scaleVector)
+                Log.i(
+                    TAG,
+                    "cut reload kept transform pos=${o.position} scale=${o.scaleVector}",
+                )
             }
         }
 
@@ -1072,12 +1073,24 @@ private fun ModelStage(model: SplatModel) {
                 val bounds = runCatching { node.getVisualBounds(null) }.getOrNull()
                 // getVisualBounds 会被几十米外的离群高斯拉爆（实测 22×25×122m），
                 // 改用 2%~98% 分位数算"看得见的那坨点"，摆放和碰撞盒都用它。
+                // 打开的是切过的 _cut 模型时：摆放/缩放按原始模型包围盒算，
+                // 保证切后剩下的部分保持和原模型一致的大小比例，而不是被重新放大到 TARGET_SIZE。
+                val cutSourceFile = File(model.assetPath)
+                val cutSourceName = cutSourceFile.nameWithoutExtension
+                val isCutAsset = cutSourceName.endsWith("_cut")
+                val placementSourceFile = if (model.fromStorage && isCutAsset) {
+                    val jobId = cutSourceName.removeSuffix("_cut")
+                    File(context.filesDir, "models/$jobId.ply")
+                        .takeIf { it.isFile } ?: cutSourceFile
+                } else {
+                    cutSourceFile
+                }
                 val robust = withContext(Dispatchers.IO) {
                     val f = if (model.fromStorage) {
-                        runCatching { SplatFilter.ensureClean(File(model.assetPath)) }
-                            .getOrDefault(File(model.assetPath))
+                        runCatching { SplatFilter.ensureClean(placementSourceFile) }
+                            .getOrDefault(placementSourceFile)
                     } else {
-                        File(model.assetPath)
+                        placementSourceFile
                     }
                     runCatching { SplatBounds.compute(f) }.getOrNull()
                 }
@@ -1185,9 +1198,9 @@ private fun ModelStage(model: SplatModel) {
                     assets.cardBack.components[DrawOrderGroupComponent::class.java] =
                         DrawOrderGroupComponent(bubbleOrder, 1)
                     assets.card.components[DrawOrderGroupComponent::class.java] =
-                        DrawOrderGroupComponent(bubbleOrder, 1)
-                    panelEntity?.components[DrawOrderGroupComponent::class.java] =
                         DrawOrderGroupComponent(bubbleOrder, 2)
+                    panelEntity?.components[DrawOrderGroupComponent::class.java] =
+                        DrawOrderGroupComponent(bubbleOrder, 3)
                     content.addEntity(assets.cardBack)
                     content.addEntity(assets.card)
                     assets.particles.forEach { content.addEntity(it) }
