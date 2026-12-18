@@ -164,21 +164,29 @@ internal class CutGestureController(
         val data = runCatching { hands.latestData }.getOrNull()
         val now = System.currentTimeMillis()
 
-        // 防误触闸门：刚点「切割」/「重新画线」时手指往往还捏着，此时不能把这一下直接当成 P0。
-        // 必须先检测到 pinchValue 低于松手阈值、连续 2~3 帧，才 armed 进入正常起笔。
+        // 防误触闸门：进切割/重新画线后最多等 2 帧就 armed，不再因为 pinch 数据缺失而长时间卡住。
         if (!armed) {
             val pinches = listOfNotNull(data?.rightPinch, data?.leftPinch).filter { it.isReady }
-            val released = pinches.isNotEmpty() && pinches.all { it.pinchValue < RELEASE_PINCH_VALUE }
-            if (released) {
-                waitReleaseFrames++
-                if (waitReleaseFrames >= WAIT_RELEASE_FRAMES) {
-                    armed = true
-                    phase = CutPhase.IDLE
-                    Log.i(TAG, "cut armed pinchMin=${"%.3f".format(pinches.minOf { it.pinchValue })}")
-                    host.onCutStatus("按住模型上一点，拖到另一点后松手")
-                }
-            } else {
-                waitReleaseFrames = 0
+            val released = pinches.isEmpty() || pinches.all { it.pinchValue < RELEASE_PINCH_VALUE }
+            waitReleaseFrames++
+            if (released || waitReleaseFrames >= WAIT_RELEASE_FRAMES) {
+                armed = true
+                phase = CutPhase.IDLE
+                val pinMin = if (pinches.isEmpty()) -1f else pinches.minOf { it.pinchValue }
+                val gapMin = listOfNotNull(data?.right, data?.left)
+                    .filter { it.isTracked() }
+                    .map {
+                        distance(
+                            it.get(HandJoint.Index.THUMB_TIP).position,
+                            it.get(HandJoint.Index.INDEX_TIP).position,
+                        )
+                    }
+                    .minOrNull() ?: -1f
+                Log.i(
+                    TAG,
+                    "cut armed pinch=${"%.2f".format(pinMin)} gap=${"%.3f".format(gapMin)} src=${if (released) "released" else "timeout"}",
+                )
+                host.onCutStatus("按住模型上一点，拖到另一点后松手")
             }
             if (!armed) return
         }
@@ -190,7 +198,12 @@ internal class CutGestureController(
                 Log.i(TAG, "cut tick phase=$phase tracking=false active=$activeSide")
                 return
             }
-            val pinching = sample.gap < RELEASE_GAP_METERS
+            // 松手判定：有 pinchValue 用 pinchValue，没有时退回指间距
+            val pinching = if (sample.pinchValue >= 0f) {
+                sample.pinchValue >= HOLD_PINCH_VALUE
+            } else {
+                sample.gap < RELEASE_GAP_METERS
+            }
             val flatHit = drawPlanePoint(sample)
             logTick(now, tracking = true, pinch = pinching, gap = sample.gap, hit = flatHit != null)
 
@@ -225,7 +238,7 @@ internal class CutGestureController(
                         Log.i(TAG, "cut released len=${"%.3f".format(span)} P0=(${fmt(a)}) P1=(${fmt(b)})")
                         buildPlane(a, b)
                     } else {
-                        Log.i(TAG, "cut cancel short len=${"%.3f".format(span)} P0=$a P1=$b")
+                        Log.i(TAG, "cut cancel reason=short len=${"%.3f".format(span)} P0=$a P1=$b")
                         p0 = null
                         p1 = null
                         phase = CutPhase.IDLE
@@ -239,12 +252,14 @@ internal class CutGestureController(
             return
         }
 
-        // ---- 未起笔：找一只真正捏紧的手起笔，锁定它 ----
+        // ---- 未起笔：找一只捏紧的手起笔，锁定它；pinchValue 可用优先用 pinchValue ----
         val right = sampleOf(data, root, "R")
         val left = sampleOf(data, root, "L")
+        fun isPinchingStart(h: HandSample): Boolean =
+            if (h.pinchValue >= 0f) h.pinchValue >= START_PINCH_VALUE else h.gap < PINCH_START_METERS
         val candidates = listOfNotNull(
-            right?.takeIf { it.gap < PINCH_START_METERS }?.let { "R" to it },
-            left?.takeIf { it.gap < PINCH_START_METERS }?.let { "L" to it },
+            right?.takeIf { isPinchingStart(it) }?.let { "R" to it },
+            left?.takeIf { isPinchingStart(it) }?.let { "L" to it },
         )
         val chosen = candidates.minByOrNull { it.second.gap }
         val anyTracked = right != null || left != null
@@ -254,6 +269,7 @@ internal class CutGestureController(
             tracking = anyTracked,
             pinch = anyPinch,
             gap = listOfNotNull(right, left).minOfOrNull { it.gap } ?: -1f,
+            pv = listOfNotNull(right, left).maxOfOrNull { it.pinchValue } ?: -1f,
             hit = chosen != null,
         )
         if (chosen == null) return
@@ -272,28 +288,41 @@ internal class CutGestureController(
         // 射线精确命中盒 → 直接用命中点；射线只是“指着附近”没打中盒时，
         // 只要射线到盒距离 < 0.5m 或捏合点离盒 < 0.5m，也立刻锁 P0（取夹到盒面上的最近点）。
         // 否则手在胸前稍偏一点就要等射线恰好穿过盒，体感是“捏了没反应、第一点延迟”。
+        // 命中模型附近即可落 P0：射线命中包围盒 / 射线离盒很近 / 掌心在盒外扩 0.5m 内，任一满足即可。
         val boxHit = intersect(hand.origin, hand.dir)
         val rayClosest = closestPointOnRayToBox(hand.origin, hand.dir)
         val rayNear = distancePointToBox(rayClosest) < NEAR_BOX_METERS
+        val palmNear = distancePointToBox(hand.palm) < NEAR_BOX_METERS
         val pinchNear = distancePointToBox(hand.pinch) < NEAR_BOX_METERS
         val nearHit = when {
             boxHit != null -> boxHit
             rayNear -> nearestOnBox(rayClosest)
+            palmNear -> nearestOnBox(hand.palm)
             pinchNear -> nearestOnBox(hand.pinch)
-            else -> null
+            else -> {
+                // 包围盒无效/手在附近但都在范围外时，退化为射线在视线平面上的投影点
+                val gaze = host.gazeStage
+                val denom = Vector3.dot(hand.dir, gaze)
+                if (abs(denom) > 1e-3f) {
+                    val t = Vector3.dot(host.modelBoundsCenter - hand.origin, gaze) / denom
+                    if (t.isFinite() && t > 0.05f) hand.origin + hand.dir * t else null
+                } else {
+                    null
+                }
+            }
         }
         if (nearHit == null) {
             Log.i(
                 TAG,
-                "cut P0 miss pinch=(${fmt(hand.pinch)}) pinchDist=${"%.3f".format(distancePointToBox(hand.pinch))} rayDist=${"%.3f".format(distancePointToBox(rayClosest))}",
+                "cut P0 miss pinch=(${fmt(hand.pinch)}) pinchDist=${"%.3f".format(distancePointToBox(hand.pinch))} palmDist=${"%.3f".format(distancePointToBox(hand.palm))} rayDist=${"%.3f".format(distancePointToBox(rayClosest))}",
             )
             host.onCutStatus("把手挪到模型附近再捏")
             return
         }
         val hitSrc = when {
-            boxHit != null -> "ray-hit"
-            rayNear -> "ray-near"
-            else -> "pinch-near"
+            boxHit != null -> "box-hit"
+            rayNear || palmNear || pinchNear -> "near-palm"
+            else -> "fallback"
         }
         // 画线平面直接锚定在 P0 上：之后 P1 只沿屏幕 x/y 动，前后深度（沿视线轴）永远和 P0 一致
         drawPlaneOrigin = nearHit
@@ -309,12 +338,22 @@ internal class CutGestureController(
         host.onCutMark(nearHit)
         host.onCutMark2(nearHit)
         host.onCutStatus("按住拖动到终点，松手生成切割线")
-        Log.i(TAG, "cut P0=(${fmt(nearHit)}) side=$side gap=${"%.3f".format(hand.gap)} src=$hitSrc")
+        Log.i(
+            TAG,
+            "cut P0 locked=(${fmt(nearHit)}) src=$hitSrc side=$side gap=${"%.3f".format(hand.gap)} pv=${"%.2f".format(hand.pinchValue)}",
+        )
     }
 
     // ------------------------------------------------------------------ 内部
 
-    private fun logTick(now: Long, tracking: Boolean, pinch: Boolean, gap: Float, hit: Boolean) {
+    private fun logTick(
+        now: Long,
+        tracking: Boolean,
+        pinch: Boolean,
+        gap: Float,
+        pv: Float = -1f,
+        hit: Boolean,
+    ) {
         val trackingChanged = lastTracking != tracking
         val pinchChanged = lastPressedLog != pinch
         if (trackingChanged || pinchChanged || now - lastTickLog >= 200L) {
@@ -323,7 +362,7 @@ internal class CutGestureController(
             lastPressedLog = pinch
             Log.i(
                 TAG,
-                "cut tick phase=$phase pinch=$pinch gap=${"%.3f".format(gap)} hit=$hit tracking=$tracking",
+                "cut tick phase=$phase pinch=$pinch gap=${"%.3f".format(gap)} pv=${"%.2f".format(pv)} hit=$hit tracking=$tracking",
             )
         }
     }
@@ -479,7 +518,10 @@ internal class CutGestureController(
         val origin: Vector3,
         val dir: Vector3,
         val pinch: Vector3,
+        val palm: Vector3,
         val gap: Float,
+        /** SDK 捏合强度 0..1；数据未就绪时为 -1（退回指间距判定）。 */
+        val pinchValue: Float,
     )
 
     /** 按左右手取一只被追踪的手及其射线；该手没被追踪到或取不到射线时返回 null。 */
@@ -499,7 +541,11 @@ internal class CutGestureController(
         )
         val pinch = runCatching { root.convertPositionFrom(pinchRaw, null) }.getOrNull()
             ?: return null
-        return HandSample(ray.first, ray.second, pinch, gap)
+        val palmRaw = hand.get(HandJoint.Index.PALM).position
+        val palm = runCatching { root.convertPositionFrom(palmRaw, null) }.getOrNull() ?: pinch
+        val pinchData = if (side == "R") data.rightPinch else data.leftPinch
+        val pinchValue = if (pinchData != null && pinchData.isReady) pinchData.pinchValue else -1f
+        return HandSample(ray.first, ray.second, pinch, palm, gap, pinchValue)
     }
 
     private fun rayOf(hand: HandPose, aim: HandAim?, root: Entity): Pair<Vector3, Vector3>? {
@@ -534,20 +580,26 @@ internal class CutGestureController(
     }
 
     private companion object {
-        /** 起笔捏合：必须真的捏紧（1.5cm），防止手自然放松时误触发。 */
-        const val PINCH_START_METERS = 0.015f
+        /** 起笔捏合（pinchValue 可用）：捏合强度达到此值即起笔。 */
+        const val START_PINCH_VALUE = 0.65f
 
-        /** 拖动已开始后，拉开到 3.5cm 才算松手。 */
+        /** 拖动保持判定（pinchValue 可用）：低于此值算松开。 */
+        const val HOLD_PINCH_VALUE = 0.35f
+
+        /** pinchValue 不可用时的兜底起笔指间距。 */
+        const val PINCH_START_METERS = 0.035f
+
+        /** pinchValue 不可用时的兜底松手指间距。 */
         const val RELEASE_GAP_METERS = 0.035f
 
         /** 松开连续这么多帧确认松手（≈80ms）。 */
         const val RELEASE_FRAMES = 5
 
         /** 起笔防误触：pinchValue 低于此值视为「手指已松开」。 */
-        const val RELEASE_PINCH_VALUE = 0.25f
+        const val RELEASE_PINCH_VALUE = 0.35f
 
-        /** 起笔防误触：连续这么多帧检测到已松开，才允许起笔（≈3 帧）。 */
-        const val WAIT_RELEASE_FRAMES = 3
+        /** 起笔防误触：最多等待这么多帧就 armed（不再长卡 WAIT_RELEASE）。 */
+        const val WAIT_RELEASE_FRAMES = 2
 
         /** 起笔时手到模型包围盒的最大距离（米）。 */
         const val NEAR_BOX_METERS = 0.5f

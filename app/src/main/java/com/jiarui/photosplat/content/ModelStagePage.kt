@@ -5,7 +5,10 @@ import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -74,6 +77,7 @@ import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.tracking.hand.HandTrackingProvider
 import com.pico.spatial.tracking.hmd.HMDTrackingProvider
 import com.pico.spatial.ui.foundation.content.SpatialView
+import com.pico.spatial.ui.foundation.content.panelSize
 import com.pico.spatial.ui.foundation.gesture.TargetEntity
 import com.pico.spatial.ui.foundation.gesture.detectSpatialTransformGesture
 import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
@@ -89,6 +93,7 @@ import kotlinx.coroutines.withContext
 private const val TAG = "PhotoSplat"
 private const val PANEL_ID = "model_panel"
 private const val CUT_PANEL_ID = "cut_panel"
+private const val CUT_HUD_ID = "cut_hud"
 
 /**
  * 切割包围盒外扩：只补高斯点自身半径那一点。
@@ -164,6 +169,9 @@ private fun ModelStage(model: SplatModel) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val converter = LocalPhysicalLengthConverter.current
+    // 切割线 2D HUD 面板：2m × 2m 透明面板（半宽 1m，覆盖整个模型；超过 UI 面板尺寸上限会渲染异常）
+    val cutHudSize = panelSize(2.0f, 2.0f)
+    val cutHudHalfMeters = 1.0f
 
     var status by remember(model.id) { mutableStateOf("正在加载 ${model.gaussianCount} 高斯点…") }
     var zoom by remember(model.id) { mutableFloatStateOf(1f) }
@@ -203,6 +211,12 @@ private fun ModelStage(model: SplatModel) {
     // 切面两侧在用户视角里的方位名（保留上方/下方 或 左/右）
     var cutLabels by remember(model.id) { mutableStateOf("保留上方" to "保留下方") }
     var cutPanelEntity by remember(model.id) { mutableStateOf<Entity?>(null) }
+    var cutHudEntity by remember(model.id) { mutableStateOf<Entity?>(null) }
+    // 切割光球/连线的 Stage 空间世界坐标（渲染时正交投影到 HUD 面板）
+    var cutHudA by remember(model.id) { mutableStateOf<Vector3?>(null) }
+    var cutHudB by remember(model.id) { mutableStateOf<Vector3?>(null) }
+    var cutHudNdcA by remember(model.id) { mutableStateOf<Offset?>(null) }
+    var cutHudNdcB by remember(model.id) { mutableStateOf<Offset?>(null) }
     // 进入切割模式时测一次模型包围盒（Stage 空间），手部射线就打这个盒子
     var cutBoundsCenter by remember(model.id) { mutableStateOf(Vector3.ZERO) }
     var cutBoundsHalfExtent by remember(model.id) { mutableStateOf(Vector3.ZERO) }
@@ -413,24 +427,27 @@ private fun ModelStage(model: SplatModel) {
                 }
 
             override fun onCutMark2(point: Vector3?) {
-                val content = stageContent ?: return
-                cutOverlay.markPoint2(content, point)
+                cutHudB = point
             }
 
             override fun onCutMark(point: Vector3?) {
-                val content = stageContent ?: return
-                // 只清切割线，包围盒线框要一直留着
-                if (point == null) cutOverlay.hideLine() else cutOverlay.markPoint(content, point)
+                if (point == null) {
+                    cutHudA = null
+                    cutHudB = null
+                } else {
+                    cutHudA = point
+                }
             }
 
             override fun onCutPlane(plane: CutPlane?) {
                 cutPlane = plane
-                val content = stageContent
-                if (plane == null || content == null) {
-                    cutOverlay.hideLine()
+                if (plane == null) {
+                    cutHudA = null
+                    cutHudB = null
                 } else {
                     cutLabels = com.jiarui.photosplat.stage.cutSideLabels(plane, gazeStageDir())
-                    cutOverlay.showPlane(content, plane)
+                    cutHudA = plane.start
+                    cutHudB = plane.end
                 }
             }
 
@@ -827,6 +844,36 @@ private fun ModelStage(model: SplatModel) {
         while (true) {
             controller.tick()
             cutController.tick()
+            // 切割 HUD：面板固定锚在模型切面深度（不随头动），把世界坐标光球/连线正交投影到面板上；
+            // 走 UI 面板层渲染，始终盖在高斯模型之上，也不会像头动锁定面板那样一直飘。
+            val a = cutHudA
+            val hudEntity = cutHudEntity
+            if (cutMode && a != null && hudEntity != null) {
+                val baseQ = EulerAngles(0f, yaw, 0f).toQuat()
+                val invQ = baseQ.conjugate()
+                val hudCenter = Vector3(cutBoundsCenter.x, cutBoundsCenter.y, a.z)
+                hudEntity.components[TransformComponent::class.java]?.apply {
+                    setPosition(hudCenter)
+                    setQuaternion(baseQ)
+                }
+                fun project(p: Vector3?): Offset? {
+                    if (p == null) return null
+                    val local = invQ.rotateVector(
+                        Vector3(p.x - hudCenter.x, p.y - hudCenter.y, p.z - hudCenter.z)
+                    )
+                    // 不做长度裁剪：拖到哪线跟到哪（超出面板边缘部分由 Canvas 自然裁掉）
+                    return Offset(local.x / cutHudHalfMeters, local.y / cutHudHalfMeters)
+                }
+                val na = project(a)
+                val nb = project(cutHudB)
+                if (cutHudNdcA != na) cutHudNdcA = na
+                if (cutHudNdcB != nb) cutHudNdcB = nb
+                hudEntity.enabled = true
+            } else {
+                if (cutHudNdcA != null) cutHudNdcA = null
+                if (cutHudNdcB != null) cutHudNdcB = null
+                cutHudEntity?.enabled = false
+            }
             // 面板平滑跟随拖动目标，阻尼掉指针坐标反馈造成的左右抖动
             val pdx = panelTargetX - panelDragX
             val pdy = panelTargetY - panelDragY
@@ -875,6 +922,9 @@ private fun ModelStage(model: SplatModel) {
                 }
             },
         attachments = {
+            AttachmentPanel(id = CUT_HUD_ID, size = cutHudSize) {
+                CutHudOverlay(a = cutHudNdcA, b = cutHudNdcB, halfMeters = cutHudHalfMeters)
+            }
             AttachmentPanel(id = PANEL_ID) {
                 StagePanel(
                     title = model.title,
@@ -1187,6 +1237,12 @@ private fun ModelStage(model: SplatModel) {
                 content.addEntity(it)
             }
 
+            cutHudEntity = attachments.entity(CUT_HUD_ID)
+            cutHudEntity?.let {
+                it.enabled = false
+                content.addEntity(it)
+            }
+
             // 切割覆盖层的实体必须在 initial 里就创建好：
             // 实测运行时 addEntity 的实体不会被渲染，只有 initial 里加的才显示
             cutOverlay.prepare(content)
@@ -1198,6 +1254,29 @@ private fun ModelStage(model: SplatModel) {
     )
 }
 
+
+/** 切割线的 2D HUD 覆盖层：在 UI 层绘制，始终显示在高斯模型上方。 */
+@Composable
+private fun CutHudOverlay(a: Offset?, b: Offset?, halfMeters: Float) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        fun toPx(o: Offset) = Offset((o.x * 0.5f + 0.5f) * w, (0.5f - o.y * 0.5f) * h)
+        val pa = a?.let(::toPx)
+        val pb = b?.let(::toPx)
+        val metersToPx = w / (halfMeters * 2f)
+        if (pa != null && pb != null) {
+            drawLine(
+                color = Color(0xFFFF1F40),
+                start = pa,
+                end = pb,
+                strokeWidth = 0.014f * metersToPx,
+            )
+        }
+        pa?.let { drawCircle(color = Color(0xFF0FEF40), radius = 0.026f * metersToPx, center = it) }
+        pb?.let { drawCircle(color = Color(0xFF00BFFF), radius = 0.026f * metersToPx, center = it) }
+    }
+}
 
 /** 卡片阶段隐藏其它窗口（窗口层永远盖在 3D 之上，不收起会挡住照片卡片）。 */
 private fun hideOtherWindows(navigator: com.pico.spatial.ui.platform.containers.SpatialNavigator): Boolean {
