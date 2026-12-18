@@ -469,7 +469,7 @@ private fun ModelCard(
             text = if (model.gaussianCount.isBlank() || model.gaussianCount == "—") {
                 model.subtitle
             } else {
-                "${model.subtitle} · ${model.gaussianCount} 高斯点"
+                "${model.gaussianCount}高斯点"
             },
             fontSize = 18.sp,
             color = Color.White,

@@ -48,21 +48,23 @@ object SplatCatalog {
     val models = listOf(
         SplatModel(
             id = "tree",
-            title = "美食",
+            title = "日本街道",
             subtitle = "新上传的高斯场景",
             assetPath = "viewer/tree.ply",
             thumbAsset = "gallery/tree.jpg",
-            gaussianCount = "112 万",
+            gaussianCount = "50.6 万",
             // SHARP 导出的 PLY 是 OpenCV 坐标（y 向下），需要翻转 y 才不会上下颠倒
             yDown = true,
         ),
         SplatModel(
             id = "desk",
-            title = "办公室一角",
+            title = "挪威街道",
             subtitle = "午后的窗边工位",
-            assetPath = "gallery/desk.spz",
+            assetPath = "gallery/desk.ply",
             thumbAsset = "gallery/desk.jpg",
-            gaussianCount = "100 万",
+            gaussianCount = "54.9 万",
+            // SHARP 导出的 PLY 是 OpenCV 坐标（y 向下），需要翻转 y
+            yDown = true,
         ),
         SplatModel(
             id = "expo",
