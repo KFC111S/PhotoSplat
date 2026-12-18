@@ -17,8 +17,8 @@ import kotlinx.coroutines.delay
 /** 目标尺寸：非场景类模型统一归一化到这个大小（米）。根据比赛反馈调大，扔到空间里更有视觉冲击。 */
 internal const val TARGET_SIZE = 1.8f
 
-/** generated 模型从气泡拽出展开后的目标最大边尺寸（米）。 */
-internal const val REVEAL_MODEL_MAX_SIZE = 4.59f
+/** generated 模型固定放大倍率：原始 1:1 尺寸整体 ×2.9，不按包围盒归一化，保持模型间相对大小。 */
+internal const val GENERATED_MODEL_SCALE = 2.9f
 
 /** 目标距离：模型近面到用户之间的距离（米）。 */
 internal const val TARGET_DISTANCE = 1.0f
@@ -67,15 +67,6 @@ internal fun isScene(size: Vector3): Boolean =
 internal fun scaleFor(size: Vector3): Float {
     val maxDim = if (maxOf(size.x, size.y) > SIZE_EPSILON) maxOf(size.x, size.y) else size.z
     return if (isScene(size)) 1f else TARGET_SIZE / maxOf(SIZE_EPSILON, maxDim)
-}
-
-/**
- * generated 模型专用：不管是否被判成场景，最大边小于 [REVEAL_MODEL_MAX_SIZE] 的放大到该尺寸；
- * 原本就比它大的模型保持 1:1（scale=1），不能反而缩小。
- */
-internal fun scaleForGenerated(size: Vector3): Float {
-    val maxDim = maxOf(size.x, size.y, size.z, SIZE_EPSILON)
-    return maxOf(1f, REVEAL_MODEL_MAX_SIZE / maxDim)
 }
 
 /** 让最近的内容落在 [TARGET_DISTANCE] 上（场景至少 [SCENE_MIN_DISTANCE]）。 */

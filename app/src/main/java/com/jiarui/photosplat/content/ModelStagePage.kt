@@ -55,8 +55,8 @@ import com.jiarui.photosplat.stage.createPickupAssets
 import com.jiarui.photosplat.stage.isScene
 import com.jiarui.photosplat.stage.offsetFor
 import com.jiarui.photosplat.stage.pxToMeters
+import com.jiarui.photosplat.stage.GENERATED_MODEL_SCALE
 import com.jiarui.photosplat.stage.scaleFor
-import com.jiarui.photosplat.stage.scaleForGenerated
 import com.pico.spatial.core.container.SpatialViewContent
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.DrawOrderGroup
@@ -173,6 +173,20 @@ private fun ModelStage(model: SplatModel) {
     var eye by remember(model.id) { mutableStateOf(Vector3(0f, 1.4f, 0f)) }
     var yaw by remember(model.id) { mutableFloatStateOf(0f) }
     var placement by remember(model.id) { mutableStateOf(Placement(1f, Vector3.ZERO, Vector3.ZERO)) }
+    // 示例模型（tree/desk/expo，打包在 assets）统一按 tree 调好的倍数放大；
+    // z 方向稍微后移，让模型近面落在控制面板(1.1m)后方，手部射线才能先选中面板，同时模型碰撞盒保留可拖动。
+    val isSampleModel = !model.fromStorage
+    // 2.4854703（上次）× 2.3823748（本次手势 zoom）≈ 5.92186
+    val sampleScaleMul = 5.92186f
+    val modelBaseOffset = remember(model.id) {
+        when {
+            model.id == "tree" -> Vector3(-0.0415f, 0.2197f, -0.26f)
+            // expo 场景：叠加用户手动拖动后的手势结果 offset=(-0.7448, 0.1932, -5.2344)
+            model.id == "expo" -> Vector3(-0.7448f, 0.1932f, -0.26f - 5.2344f)
+            isSampleModel -> Vector3(0f, 0f, -0.26f)
+            else -> Vector3.ZERO
+        }
+    }
     // 用户手势叠加量：世界位移（米）与相对基准朝向的旋转
     var userOffset by remember(model.id) { mutableStateOf(Vector3.ZERO) }
     var userRotation by remember(model.id) { mutableStateOf(Quat.identity()) }
@@ -243,17 +257,23 @@ private fun ModelStage(model: SplatModel) {
 
         val offset = if (placement.nearUnit != 0f) {
             if (placement.isScene) {
-                maxOf(0f, SCENE_MIN_DISTANCE - s * placement.nearUnit)
+                // 允许负偏移：放大后 s*nearUnit 会大于 SCENE_MIN_DISTANCE，
+                // 夹 0 会把模型推到几米甚至几十米外，看起来就变小了。
+                SCENE_MIN_DISTANCE - s * placement.nearUnit
             } else {
                 TARGET_DISTANCE - s * placement.nearUnit
             }
         } else {
             offsetFor(placement.center, placement.size, s)
         }
+        // expo 场景体积很大（放大后约 65×24×104m），近面贴太近会像钻进模型里；
+        // 整体再推远 2m，保持放大倍数不变。
+        val extraDistance = if (model.id == "expo") 2.0f else 0f
+        val placedOffset = offset + extraDistance
         val basePos = Vector3(
-            eye.x + forward.x * offset,
-            eye.y + forward.y * offset,
-            eye.z + forward.z * offset,
+            eye.x + forward.x * placedOffset + modelBaseOffset.x,
+            eye.y + forward.y * placedOffset + modelBaseOffset.y,
+            eye.z + forward.z * placedOffset + modelBaseOffset.z,
         )
 
         // 用户旋转/缩放以模型可视中心为枢轴，避免绕拍摄原点甩动
@@ -1120,9 +1140,14 @@ private fun ModelStage(model: SplatModel) {
                 val isFlat = flatness < 0.25f && size.x > 0f && size.y > 0f
                 splat.enablePerformanceMode = isFlat
                 Log.i(TAG, "$model.id flatness=$flatness isFlat=$isFlat perfMode=$isFlat size=$size")
-                // generated 模型：不管 isScene 与否，最大边统一归一化到 REVEAL_MODEL_MAX_SIZE（2.0m）
+                // generated 模型固定等比放大 GENERATED_MODEL_SCALE 倍（原始 1:1 ×2.9，不归一化）；
+                // 其余模型（内置示例）按 tree 调好的倍数等比放大。
                 val isGeneratedModel = model.id == "generated" || model.id.startsWith("gen:")
-                val scale = if (isGeneratedModel) scaleForGenerated(size) else scaleFor(size)
+                val scale = if (isGeneratedModel) {
+                    GENERATED_MODEL_SCALE
+                } else {
+                    scaleFor(size) * sampleScaleMul
+                }
                 val scene = isScene(size)
 
                 // 可交互：碰撞盒挂在可视中心上，作为模型的子实体。
